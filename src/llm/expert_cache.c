@@ -221,11 +221,25 @@ void janas_ec_drop_slot(struct janas_expert_cache *c, int32_t s)
 }
 
 /* A GGUF's part opened for its experts' pages: O_DIRECT where asked and
-   the filesystem takes it, else buffered */
+   the filesystem takes it, else buffered.
+   Modified 2026-12-29: buffered overlapped reads are opt-in on Windows. */
 static int gg_open(const char *path, int direct)
 {
     if (!path)
         return -1;
+#ifdef _WIN32
+    (void)direct;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    const char *overlapped = getenv("JANAS_GGUF_OVERLAPPED");
+    if (fd >= 0 && overlapped && !strcmp(overlapped, "1")) {
+        int nfd = janas_reopen_read_overlapped(fd);
+        if (nfd >= 0) {
+            close(fd);
+            return nfd;
+        }
+    }
+    return fd;
+#else
 #ifdef O_DIRECT
     int fd = direct ? open(path, O_RDONLY | O_CLOEXEC | O_DIRECT) : -1;
 #else
@@ -233,6 +247,7 @@ static int gg_open(const char *path, int direct)
     (void)direct;
 #endif
     return fd >= 0 ? fd : open(path, O_RDONLY | O_CLOEXEC);
+#endif
 }
 
 static void io_worker(void *arg, int tid, int n_threads)

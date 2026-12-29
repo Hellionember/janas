@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-29: allow buffered overlapped reads on Windows. */
 /*
  * reopen.c - see reopen.h. Linux: the file's entry in /proc/self/fd.
  * macOS: the path F_GETPATH gives, opened again; direct reads are the page
@@ -17,12 +18,11 @@
 #ifdef _WIN32
 #include <windows.h>
 
-int janas_reopen_read(int fd, int direct)
+static int reopen_read(int fd, DWORD flags)
 {
     HANDLE h = (HANDLE)_get_osfhandle(fd);
     if (h == INVALID_HANDLE_VALUE)
         return -1;
-    DWORD flags = direct ? FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED : 0;
     HANDLE n = ReOpenFile(
         h, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         flags);
@@ -32,6 +32,17 @@ int janas_reopen_read(int fd, int direct)
     if (nfd < 0)
         CloseHandle(n);
     return nfd;
+}
+
+int janas_reopen_read(int fd, int direct)
+{
+    DWORD flags = direct ? FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED : 0;
+    return reopen_read(fd, flags);
+}
+
+int janas_reopen_read_overlapped(int fd)
+{
+    return reopen_read(fd, FILE_FLAG_OVERLAPPED);
 }
 
 #elif defined(__APPLE__)

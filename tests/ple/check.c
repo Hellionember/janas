@@ -86,8 +86,13 @@ static int check_mapping(struct janas_llm_model *m, int ram,
 {
     PROCESS_MEMORY_COUNTERS_EX after = usage();
     uint64_t first = m->res_hole[0], last = m->res_hole[1];
-    const char *opt = getenv("JANAS_PLE_SPARSE");
-    int sparse = !ram && (!opt || atoi(opt) > 0);
+    int sparse = 0;
+#ifdef __x86_64__
+    const char *opt = getenv("JANAS_PLE_SPARSE"), *ne = getenv("JANAS_NPU");
+    sparse = !ram && (!opt || atoi(opt) > 0) && ne && !strcmp(ne, "0");
+#else
+    (void)ram;
+#endif
     uint8_t *p = m->resident;
     if (!first || last <= first || last > m->j.h.resident_bytes ||
         (uintptr_t)p % JANAS_HUGE_PAGE ||
@@ -105,6 +110,34 @@ static int check_mapping(struct janas_llm_model *m, int ram,
     return 0;
 }
 #endif
+
+/* Ensure the continuation actually needs the saved n-gram history.
+   With this fixture a different previous token selects a different row. */
+static int check_replay(struct janas_llm_model *m, const int32_t tokens[3],
+                        const float expected[3 * vocab])
+{
+    float one[vocab];
+    for (unsigned i = 0; i < 3; i++)
+        if (janas_llm_model_forward(m, tokens + i, 1, i, one, 1) ||
+            memcmp(one, expected + i * vocab, sizeof one))
+            return 1;
+    const int32_t prefix[2] = {2, 1}, other[2] = {2, 2}, next = 1;
+    if (janas_llm_model_forward(m, prefix, 2, 0, one, 0))
+        return 1;
+    struct janas_llm_state *saved = janas_llm_model_state_save(m, 2);
+    if (!saved)
+        return 1;
+    float direct[vocab];
+    int bad = janas_llm_model_forward(m, &next, 1, 2, direct, 1) ||
+              janas_llm_model_forward(m, other, 2, 0, one, 0) ||
+              janas_llm_model_forward(m, &next, 1, 2, one, 1) ||
+              !memcmp(direct, one, sizeof one) ||
+              janas_llm_model_state_load(m, saved) ||
+              janas_llm_model_forward(m, &next, 1, 2, one, 1) ||
+              memcmp(direct, one, sizeof one);
+    janas_llm_state_free(saved);
+    return bad;
+}
 
 static int verify(const char *path, int ram, int type, const char *output,
                   const char *reject)
@@ -203,6 +236,11 @@ static int verify(const char *path, int ram, int type, const char *output,
     }
     if (check(model, logits + 2 * vocab, 0, a, b, tail, tail))
         goto done;
+    if (check_replay(model, tokens, logits)) {
+        fprintf(stderr,
+                "token-by-token replay or n-gram state restore failed\n");
+        goto done;
+    }
     FILE *f = fopen(output, "wbx");
     if (!f) {
         perror(output);

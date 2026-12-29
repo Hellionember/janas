@@ -10,6 +10,34 @@ from pathlib import Path
 import generate
 
 
+def compile_check(scratch):
+    """Match build.sh's native x86-64 Windows CPU release flags."""
+    if os.name != "nt":
+        raise SystemExit("Outside Windows, pass an already compiled test executable.")
+    root = Path(__file__).resolve().parents[2]
+    lib = root / "lib" / "x86_64-windows-release"
+    archives = [lib / name for name in ("libjanas.a", "libjanas_third.a")]
+    if not all(path.is_file() for path in archives):
+        raise SystemExit("Build Janas first with ./build.sh release build")
+    compiler = os.environ.get("CC", "gcc")
+    flags = (
+        "-std=gnu11 -D_GNU_SOURCE= -Wall -Wextra -Werror -pthread "
+        "-ffp-contract=off -Isrc -Iinclude -Wno-error=format-truncation "
+        "-D_WIN32_WINNT=0x0A00 -D__USE_MINGW_ANSI_STDIO=1 -D_FILE_OFFSET_BITS=64 "
+        "-Isrc/common/win -include src/common/win_compat.h -O2 -DNDEBUG -static"
+    ).split()
+    libs = (
+        "-lm -lws2_32 -lbcrypt -liphlpapi -lpsapi -lshell32 -lole32 -luuid "
+        "-lwevtapi -lwlanapi -ladvapi32 -lpowrprof -lcrypt32 -lsetupapi"
+    ).split()
+    check = scratch / "check-ple.exe"
+    subprocess.run(
+        [compiler, *flags, "tests/ple/check.c", *archives, *libs, "-o", check],
+        cwd=root, check=True,
+    )
+    return check
+
+
 def run(check, scratch, *, large=False, rejects_only=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("JANAS_")}
     env.update(JANAS_GPU="0", JANAS_NPU="0", JANAS_PLE_RAM="0", OMP_NUM_THREADS="1")
@@ -39,9 +67,13 @@ def run(check, scratch, *, large=False, rejects_only=False):
         if fmt != "lamq":
             fixtures.append(generate.split(scratch / fmt, fmt))
         for fixture in fixtures:
-            for label, ram, sparse in (("disk", "0", None), ("off", "0", "0"),
-                                        ("ram", "1", "1")):
+            cases = [("disk", "0", None), ("off", "0", "0"), ("ram", "1", "1")]
+            if fmt == "q1" and fixture.suffix == ".jns":
+                cases.append(("unknown-npu", "0", "1"))
+            for label, ram, sparse in cases:
                 settings = dict(env, JANAS_PLE_RAM=ram)
+                if label == "unknown-npu":
+                    settings["JANAS_NPU"] = "unknown"
                 if sparse is not None:
                     settings["JANAS_PLE_SPARSE"] = sparse
                 out = scratch / f"{fixture.name}.{label}.bin"
@@ -58,11 +90,13 @@ def run(check, scratch, *, large=False, rejects_only=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", type=Path, help="path to the compiled tests/ple/check.c")
+    parser.add_argument("check", type=Path, nargs="?",
+                        help="compiled tests/ple/check.c (optional on Windows x64)")
     parser.add_argument("--large", action="store_true", help="use 262144 rows for larger deltas")
     parser.add_argument("--rejects-only", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="janas-ple-") as work:
-        run(args.check.resolve(strict=True), Path(work), large=args.large,
-            rejects_only=args.rejects_only)
+        scratch = Path(work).resolve()
+        check = args.check.resolve(strict=True) if args.check else compile_check(scratch)
+        run(check, scratch, large=args.large, rejects_only=args.rejects_only)
     print("PLE integration: ok")

@@ -1196,7 +1196,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             skip_b = skip_a;
         m->res_hole[0] = skip_a, m->res_hole[1] = skip_b;
     }
-#ifdef _WIN64
+#if defined(_WIN64) && defined(__x86_64__)
     /* The NPU is opened later. Require it to be explicitly off. A
        requested GPU may still have failed to open: stay conservative. */
     const char *ne = getenv("JANAS_NPU");
@@ -1205,7 +1205,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         ((m->ngl && m->j.fd >= 0 && m->ng_tab->type == JANAS_LAMQ_PLE) ||
          (!m->ngl && (m->ng_tab->type == JANAS_IQ4_NL ||
                       m->ng_tab->type == JANAS_PLE_Q1_TYPE))) &&
-        (o->no_npu || (ne && atoi(ne) <= 0)))
+        (o->no_npu || (ne && !strcmp(ne, "0"))))
         m->resident = janas_ple_reserve(&m->j, m->ple_tok, skip_a, skip_b,
                                         &m->resident_reservation);
 #endif

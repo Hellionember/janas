@@ -1188,13 +1188,18 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     m->ple_ram = m->ple_tok && (pre ? atoi(pre) > 0 : o->ple_ram);
     uint64_t skip_a = m->j.h.resident_bytes, skip_b = skip_a;
     if (m->ple_tok && m->ple_tok->offset >= m->j.h.resident_offset) {
-        skip_a = (m->ple_tok->offset - m->j.h.resident_offset) & ~4095ull;
-        skip_b =
-            (m->ple_tok->offset - m->j.h.resident_offset + m->ple_tok->bytes) &
-            ~4095ull;
-        if (skip_b < skip_a)
-            skip_b = skip_a;
-        m->res_hole[0] = skip_a, m->res_hole[1] = skip_b;
+        /* Only skip pages wholly inside PLE. An earlier tensor may end
+           on the page containing the first byte of this table. */
+        const uint64_t start = m->ple_tok->offset - m->j.h.resident_offset;
+        const uint64_t mask = JANAS_JNS_ALIGN - 1;
+        if (start <= m->j.h.resident_bytes &&
+            m->ple_tok->bytes <= m->j.h.resident_bytes - start) {
+            skip_a = start & ~mask;
+            skip_b = (start + m->ple_tok->bytes) & ~mask;
+            if (skip_a < start && skip_a < skip_b)
+                skip_a += JANAS_JNS_ALIGN;
+            m->res_hole[0] = skip_a, m->res_hole[1] = skip_b;
+        }
     }
 #if defined(_WIN64) && defined(__x86_64__)
     /* The NPU is opened later. Require it to be explicitly off. A

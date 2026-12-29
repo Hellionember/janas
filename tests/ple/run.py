@@ -64,6 +64,10 @@ def run(check, scratch, *, large=False, rejects_only=False):
         reference = None
         fixtures = [scratch / f"{fmt}.jns"]
         fixtures[0].write_bytes(generate.generate(fmt))
+        if not large:
+            shared = scratch / f"{fmt}-shared.jns"
+            shared.write_bytes(generate.generate(fmt, shared=True))
+            fixtures.append(shared)
         if fmt != "lamq":
             fixtures.append(generate.split(scratch / fmt, fmt))
         for fixture in fixtures:

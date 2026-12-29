@@ -89,7 +89,8 @@ static int check_mapping(struct janas_llm_model *m, int ram,
     int sparse = 0;
 #ifdef __x86_64__
     const char *opt = getenv("JANAS_PLE_SPARSE"), *ne = getenv("JANAS_NPU");
-    sparse = !ram && (!opt || atoi(opt) > 0) && ne && !strcmp(ne, "0");
+    sparse = !ram && (!opt || atoi(opt) > 0) && ne && !strcmp(ne, "0") &&
+             m->ng_tab->offset % JANAS_JNS_ALIGN == 0;
 #else
     (void)ram;
 #endif
@@ -183,6 +184,22 @@ static int verify(const char *path, int ram, int type, const char *output,
         model->npu) {
         fprintf(stderr, "unexpected model geometry or PLE mode\n");
         goto done;
+    }
+    if (model->ng_tab->offset % JANAS_JNS_ALIGN != 0) {
+        const struct janas_jns_tensor *n =
+            janas_jns_tensor(&model->j, "blk.0.ple_norm_conv.weight");
+        float prefix[2 * dm];
+        uint64_t start = model->j.h.resident_offset;
+        if (!n || n->bytes != sizeof(prefix) || n->offset < start ||
+            n->offset % JANAS_JNS_ALIGN ||
+            n->offset + n->bytes != model->ng_tab->offset ||
+            janas_jns_pread(&model->j, prefix, sizeof(prefix), n->offset) ||
+            memcmp(model->resident + (n->offset - start), prefix,
+                   sizeof(prefix)) ||
+            model->res_hole[0] != n->offset - start + JANAS_JNS_ALIGN) {
+            fprintf(stderr, "lost tensor on shared PLE page\n");
+            goto done;
+        }
     }
 #ifdef _WIN64
     base = model->resident_reservation;

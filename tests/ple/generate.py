@@ -148,7 +148,7 @@ def q1_table():
     return table
 
 
-def generate(format_name, fault=None):
+def generate(format_name, fault=None, shared=False):
     data = bytearray()
     tensors = []
     meta = metadata(fault)
@@ -165,6 +165,8 @@ def generate(format_name, fault=None):
                 assert typ == Q8 and cols % 32 == 0
                 payload = bytes(count // 32 * 34)
         alignment = PAGE if typ in [PLE, IQ4_NL, Q1] else 64
+        if shared:
+            alignment = PAGE if name == "blk.0.ple_norm_conv.weight" else 64
         data.extend(bytes(align(len(data), alignment) - len(data)))
         tensors.append(pack("64sII7Q", name.encode("utf-8"), typ, 2 if rows else 1,
                             cols, rows, 0, 0, resident_at + len(data), len(payload), 0))
@@ -197,7 +199,11 @@ def generate(format_name, fault=None):
         ("ple_norm_key.weight", 2 * DM, 0), ("ple_norm_query.weight", 2 * DM, 0),
         ("ple_norm_conv.weight", 2 * DM, 0), ("ple_conv1d.weight", 2, 2 * DM),
     ]:
-        add("blk.0." + name, F32, cols, rows)
+        if not (shared and name == "ple_norm_conv.weight"):
+            add("blk.0." + name, F32, cols, rows)
+    if shared:
+        # Put 512 nonzero floats on the same page as the start of PLE.
+        add("blk.0.ple_norm_conv.weight", F32, 2 * DM)
     ple_type, make_table = {
         "lamq": (PLE, ple_table),
         "iq4nl": (IQ4_NL, iq4nl_table),

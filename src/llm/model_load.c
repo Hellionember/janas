@@ -39,6 +39,7 @@
 #include "model_impl.h"
 #include "ple_win.h"
 #include "ple_q1.h"
+#include "expert_cache_layout.h"
 
 static int meta_u32(struct janas_llm_model *m, const char *suffix, uint32_t *v)
 {
@@ -1779,9 +1780,28 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     if (o->iq_fast > 0 && m->exp_level == 3 &&
         !(m->gpu && !janas_gpu_shares_host(m->gpu)))
         janas_m_iqt_plan(m, o->iq_fast);
-    m->cache = janas_expert_cache_create_split(
-        &m->j, m->mtp_own_cache ? m->n_layer : m->j.h.n_layer, m->n_layer,
-        o->cache_bytes, m->exp_level, m->io, err, err_len);
+    /* A full cache can use exact GGUF slot sizes without changing any
+       eviction decisions. Never select the experimental partial split. */
+    int try_full = 0, used_full = 0;
+#if defined(_WIN64) && defined(__x86_64__)
+    const char *ec = getenv("JANAS_EXPERT_CLASSES");
+    try_full = ec && !strcmp(ec, "full") && !want_gpu && !m->gpu &&
+               (o->no_npu || (ne && !strcmp(ne, "0"))) && !m->mtp &&
+               !o->mtp_path && !m->mtp_open && m->exp_level == 3 &&
+               !m->exp_planes && !m->lamq && !o->iq_fast && !m->j.slot_grow &&
+               !m->miss_skip && m->k_use == m->k;
+#endif
+    if (try_full)
+        m->cache = janas_expert_cache_create_full(
+            &m->j, m->j.h.n_layer, m->n_layer, o->cache_bytes, m->exp_level,
+            m->io, err, err_len, &used_full);
+    else
+        m->cache = janas_expert_cache_create_split(
+            &m->j, m->mtp_own_cache ? m->n_layer : m->j.h.n_layer, m->n_layer,
+            o->cache_bytes, m->exp_level, m->io, err, err_len);
+    if (m->cache && used_full)
+        fprintf(stderr, "janas: full GGUF placement in %d size classes\n",
+                janas_expert_cache_classes(m->cache));
     if (!m->cache)
         goto fail;
     janas_m_iqt_apply(m);

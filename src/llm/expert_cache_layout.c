@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
-   Copyright (C) 2026 Maurizio Cammalleri */
+   Copyright (C) 2026 Maurizio Cammalleri
+   Modified 2026-12-29 */
 /*
  * expert_cache_layout.c - the expert cache's size classes and how a budget
  * is cut among them (see expert_cache_impl.h).
  */
 #include "expert_cache_impl.h"
 
-#include "expert_cache.h"
+#include "expert_cache_layout.h"
+
+#include "common/aligned.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +27,91 @@ static uint64_t round_page(uint64_t b)
 static int lamq_layer(const struct janas_jns *j, uint32_t l)
 {
     return j->layers[l].m[JANAS_JNS_GATE].type == JANAS_JNS_LAMQ;
+}
+
+/* Full CPU GGUF placement has one size per layer. Count the exact
+   sizes without the user's LAMQ merging limit or any partial split. */
+static uint64_t gguf_full_classes(const struct janas_jns *j, uint32_t n_layer,
+                                  uint32_t n_main, int level,
+                                  struct janas_ec_part *p)
+{
+    uint32_t ne = j->h.n_expert;
+    uint64_t keys = (uint64_t)n_layer * ne;
+    if (!j->gg || strncmp(j->h.arch, "qwen4exp", sizeof(j->h.arch)) != 0 ||
+        !j->layers || !n_layer || n_main != n_layer ||
+        n_layer != j->h.n_layer || !j->h.n_expert_used ||
+        j->h.n_expert_used > ne || level != 3 || j->slot_grow ||
+        keys > INT32_MAX ||
+        keys > SIZE_MAX / (3 * sizeof(struct janas_ec_read)))
+        return 0;
+
+    p->n_layer = n_layer;
+    uint64_t total = 0;
+    for (uint32_t l = 0; l < n_layer; l++) {
+        const struct janas_jns_layer *ly = &j->layers[l];
+        uint64_t size = ly->slot_bytes;
+        if (!size || size % JANAS_JNS_ALIGN || lamq_layer(j, l) ||
+            ly->plane[0].type || ly->plane[1].type ||
+            ly->level_bytes[0] != size || ly->level_bytes[1] != size ||
+            ly->level_bytes[2] != size || size > (UINT64_MAX - total) / ne)
+            return 0;
+        total += size * ne;
+
+        int c = 0;
+        while (c < p->n_cls && p->cls[c].size < size)
+            c++;
+        if (c == p->n_cls || p->cls[c].size != size) {
+            if (p->n_cls == JANAS_EC_MAX_CLASSES)
+                return 0;
+            memmove(&p->cls[c + 1], &p->cls[c],
+                    (size_t)(p->n_cls - c) * sizeof(*p->cls));
+            p->cls[c] = (struct janas_ec_class){.size = size, .layer_max = ne};
+            p->n_cls++;
+        }
+        p->cls[c].keys += ne;
+        p->cls[c].n += ne;
+    }
+    /* No absent experts, and room for the arena guard and rounding. */
+    size_t extra = JANAS_ARENA_GUARD + JANAS_HUGE_PAGE - 1;
+#if defined(_WIN32) || defined(JANAS_ALIGNED_CHECK)
+    extra += JANAS_HUGE_PAGE + sizeof(struct janas_align_tag);
+#endif
+    if (p->n_cls < 2 || total != j->h.experts_bytes ||
+        total > SIZE_MAX - extra ||
+        (uint64_t)n_layer + 1 > SIZE_MAX / sizeof(int32_t) / (size_t)p->n_cls)
+        return 0;
+    return total;
+}
+
+uint64_t janas_ec_full_room(const struct janas_jns *j, uint32_t n_layer,
+                            uint32_t n_main, int level)
+{
+    struct janas_ec_part p = {0};
+    return gguf_full_classes(j, n_layer, n_main, level, &p);
+}
+
+int janas_ec_layout_full(const struct janas_jns *j, uint32_t n_layer,
+                         uint32_t n_main, int level, uint64_t budget,
+                         struct janas_ec_layout *o)
+{
+    memset(o, 0, sizeof(*o));
+    struct janas_ec_part *p = &o->main;
+    uint64_t room = gguf_full_classes(j, n_layer, n_main, level, p);
+    if (!room || room > budget)
+        return 0;
+    if (p->n_cls > 1) {
+        uint32_t ne = j->h.n_expert;
+        p->key_cls = malloc((size_t)n_layer * ne);
+        if (!p->key_cls)
+            return 0;
+        for (uint32_t l = 0; l < n_layer; l++) {
+            int c = 0;
+            while (p->cls[c].size != j->layers[l].slot_bytes)
+                c++;
+            memset(p->key_cls + (size_t)l * ne, c, ne);
+        }
+    }
+    return 1;
 }
 
 static int by_size(const void *a, const void *b)

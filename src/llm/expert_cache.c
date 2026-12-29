@@ -8,6 +8,7 @@
 #include "expert_cache.h"
 
 #include "expert_cache_impl.h"
+#include "expert_cache_layout.h"
 
 #include "common/aligned.h"
 #include "common/reopen.h"
@@ -693,20 +694,24 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
     return c;
 }
 
-struct janas_expert_cache *
-janas_expert_cache_create_split(const struct janas_jns *j, uint32_t n_layer,
-                                uint32_t n_main, uint64_t budget_bytes,
-                                int level, struct janas_pool *io, char *err,
-                                size_t err_len)
+/* 2026-12-29: the full layout is local to this cache creation. */
+static struct janas_expert_cache *
+cache_create(const struct janas_jns *j, uint32_t n_layer, uint32_t n_main,
+             uint64_t budget_bytes, int level, struct janas_pool *io, char *err,
+             size_t err_len, int try_full, int *used_full)
 {
+    if (used_full)
+        *used_full = 0;
     if (level < 1 || level > 3) {
         snprintf(err, err_len, "expert level %d out of range", level);
         return NULL;
     }
     struct janas_ec_layout o;
     clamp_layers(j, &n_layer, &n_main);
-    if (janas_ec_layout(j, n_layer, n_main, level, budget_bytes, &o, err,
-                        err_len) != 0)
+    int full = try_full && janas_ec_layout_full(j, n_layer, n_main, level,
+                                                budget_bytes, &o);
+    if (!full && janas_ec_layout(j, n_layer, n_main, level, budget_bytes, &o,
+                                 err, err_len) != 0)
         return NULL;
     uint64_t at = janas_ec_part_bytes(&o.main);
     struct janas_expert_cache *c = NULL;
@@ -735,7 +740,29 @@ janas_expert_cache_create_split(const struct janas_jns *j, uint32_t n_layer,
                     k, (size_t)c->cls[k].n, c->cls[k].keys,
                     (unsigned long long)c->cls[k].size,
                     (double)c->cls[k].n * (double)c->cls[k].size / 1e9);
+    if (used_full && c)
+        *used_full = full;
     return c;
+}
+
+struct janas_expert_cache *
+janas_expert_cache_create_split(const struct janas_jns *j, uint32_t n_layer,
+                                uint32_t n_main, uint64_t budget_bytes,
+                                int level, struct janas_pool *io, char *err,
+                                size_t err_len)
+{
+    return cache_create(j, n_layer, n_main, budget_bytes, level, io, err,
+                        err_len, 0, NULL);
+}
+
+struct janas_expert_cache *
+janas_expert_cache_create_full(const struct janas_jns *j, uint32_t n_layer,
+                               uint32_t n_main, uint64_t budget_bytes,
+                               int level, struct janas_pool *io, char *err,
+                               size_t err_len, int *used_full)
+{
+    return cache_create(j, n_layer, n_main, budget_bytes, level, io, err,
+                        err_len, 1, used_full);
 }
 
 struct janas_expert_cache *janas_expert_cache_create(const struct janas_jns *j,

@@ -10,7 +10,7 @@ from pathlib import Path
 import generate
 
 
-def compile_check(scratch):
+def compile_check(scratch, source="check.c", link=()):
     """Match build.sh's native x86-64 Windows CPU release flags."""
     if os.name != "nt":
         raise SystemExit("Outside Windows, pass an already compiled test executable.")
@@ -30,9 +30,9 @@ def compile_check(scratch):
         "-lm -lws2_32 -lbcrypt -liphlpapi -lpsapi -lshell32 -lole32 -luuid "
         "-lwevtapi -lwlanapi -ladvapi32 -lpowrprof -lcrypt32 -lsetupapi"
     ).split()
-    check = scratch / "check-ple.exe"
+    check = scratch / f"{Path(source).stem}-ple.exe"
     subprocess.run(
-        [compiler, *flags, "tests/ple/check.c", *archives, *libs, "-o", check],
+        [compiler, *flags, f"tests/ple/{source}", *link, *archives, *libs, "-o", check],
         cwd=root, check=True,
     )
     return check

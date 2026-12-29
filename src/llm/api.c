@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-29: optional CPU RAM/commit guard for Windows. */
 /*
  * api.c - the public API (include/janas/llm.h): the model and its tokens;
  * the chat is in api_chat.c and api_reply.c.
@@ -36,6 +37,7 @@
 #include "llm/chat.h"
 #include "llm/vision.h"
 #include "llm/metrics.h"
+#include "llm/win_budget.h"
 
 static _Thread_local char last_error[256];
 
@@ -695,6 +697,41 @@ static uint64_t mem_fixed(const struct mem_need *e,
     return need;
 }
 
+/* The opt-in guard has a deliberately narrow CPU profile. Check these
+   options before even the NPU capacity probe in mem_need. A rejected
+   request must not silently switch to a different-quality configuration. */
+static const char *guard_profile(const struct janas_llm_params *p)
+{
+#if defined(_WIN64) && defined(__x86_64__)
+    const char *gpu = getenv("JANAS_GPU"), *npu = getenv("JANAS_NPU");
+    if (gpu ? strcmp(gpu, "0") != 0 : p->mode != JANAS_LLM_MODE_ECO)
+        return "set JANAS_GPU=0 for CPU only";
+    if (!npu || strcmp(npu, "0"))
+        return "set JANAS_NPU=0 for CPU only";
+    if (p->mtp_path || p->draft_path)
+        return "MTP or a draft model is outside the single-model profile";
+    if (p->min_quality == JANAS_LLM_QUALITY_LOWEST || getenv("JANAS_EXPERTS"))
+        return "automatic expert skipping or expert count overrides are unsupported";
+    const char *off[] = {"JANAS_PLE_RAM", "JANAS_IQ_FAST", "JANAS_MISS_SKIP",
+                         NULL};
+    for (int i = 0; off[i]; i++) {
+        const char *v = getenv(off[i]);
+        if (v && strcmp(v, "0"))
+            return "requires disk PLE, IQ_FAST off and no miss skipping";
+    }
+    const char *ec = getenv("JANAS_EXPERT_CLASSES"),
+               *sp = getenv("JANAS_PLE_SPARSE"), *kv = getenv("JANAS_KV");
+    if ((ec && strcmp(ec, "full") && strcmp(ec, "off")) ||
+        (sp && strcmp(sp, "0") && strcmp(sp, "1")) ||
+        (kv && janas_kv_mode_parse(kv) < 0))
+        return "unknown cache, sparse reservation or KV option";
+    return NULL;
+#else
+    (void)p;
+    return "only supported on Windows x86-64";
+#endif
+}
+
 int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
                        janas_llm **out)
 {
@@ -712,6 +749,16 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
     }
     if (p.n_ctx == 0)
         p.n_ctx = 16384;
+    const char *guard = getenv("JANAS_COMMIT_GUARD");
+    int guarded = guard && !strcmp(guard, "1");
+    if (guard && !guarded && strcmp(guard, "0"))
+        return janas_api_fail(JANAS_LLM_EINVAL,
+                              "JANAS_COMMIT_GUARD must be 0 or 1");
+    if (guarded) {
+        const char *why = guard_profile(&p);
+        if (why)
+            return janas_api_fail(JANAS_LLM_EINVAL, "commit guard: %s", why);
+    }
     janas_llm *llm = calloc(1, sizeof(*llm));
     if (!llm)
         return janas_api_fail(JANAS_LLM_ENOMEM, "out of memory");
@@ -766,7 +813,7 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
        it saves goes to the experts, which the disk would serve otherwise */
     int kv_mode = kv_plain(arch, sizeof(arch), p.kv_mode);
     mem_need(&j, p.n_ctx, p.mtp_path != NULL, pic_block, kv_mode, &e);
-    if (rc == 0 && kv_mode == JANAS_KV_8 && p.cache_bytes == 0 &&
+    if (!guarded && rc == 0 && kv_mode == JANAS_KV_8 && p.cache_bytes == 0 &&
         janas_kv_mode_parse(getenv("JANAS_KV")) < 0 &&
         p.kv_mode == JANAS_KV_AUTO &&
         janas_kv_mode_fits(JANAS_KV_K8V4, e.kv_len) &&
@@ -793,8 +840,8 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
        a fifth of the machine's memory left free: the computer stays usable
        for other programs (a tighter margin pushed the desktop into swap) */
     uint64_t cache = p.cache_bytes;
-    int no_npu = 0;
-    if (cache == 0) {
+    int no_npu = guarded;
+    if (!guarded && cache == 0) {
         uint64_t avail = janas_mem_available(),
                  need = mem_fixed(&e, &p) + reserve;
         cache = avail > need + ((uint64_t)1 << 30) ? avail - need
@@ -842,7 +889,7 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
      * asks for it, the cache giving it the room; 0 never.
      */
     int table_ram = 0;
-    if (e.table) {
+    if (!guarded && e.table) {
         const char *pr = getenv("JANAS_PLE_RAM");
         /* the NPU's copies only where it stays on */
         uint64_t avail = janas_mem_available();
@@ -867,7 +914,7 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
      * sets the level.
      */
     int iq_fast = 0;
-    if (e.experts_t[1] || e.experts_t[2] || e.experts_t[3]) {
+    if (!guarded && (e.experts_t[1] || e.experts_t[2] || e.experts_t[3])) {
         const char *f = getenv("JANAS_IQ_FAST");
         if (f) {
             iq_fast = atoi(f) < 0 ? 0 : atoi(f) > 3 ? 3 : atoi(f);
@@ -888,7 +935,7 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
        given too: told to the user where only that margin keeps some of them
        on the disk, never taken */
     uint64_t spare = 0;
-    if (p.cache_bytes == 0) {
+    if (!guarded && p.cache_bytes == 0) {
         uint64_t avail = janas_mem_available(),
                  fixed = mem_fixed(&e, &p) - (no_npu ? e.npu : 0) +
                          (table_ram ? e.table : 0);
@@ -927,14 +974,33 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
         .no_mtp = p.no_mtp,
         .kv_mode = kv_mode,
         .iq_fast = iq_fast};
+#if defined(_WIN64) && defined(__x86_64__)
+    struct janas_budget_request request = {.cache = p.cache_bytes,
+                                           .reserve = reserve,
+                                           .ctx = p.n_ctx,
+                                           .min_block = pic_block,
+                                           .kv_mode = kv_mode};
+    if (guarded) {
+        const char *ec = getenv("JANAS_EXPERT_CLASSES");
+        request.full = ec && !strcmp(ec, "full");
+        mo.budget = &request;
+    }
+#endif
     llm->path = strdup(path);
     llm->m = janas_llm_model_load(path, &mo, err, sizeof(err));
     if (!llm->m) {
+        free(llm->path);
         janas_api_template_close(llm);
         janas_tokenizer_destroy(llm->tok);
         free(llm);
+        if (guarded)
+            return janas_api_fail(JANAS_LLM_EOPEN, "%s", err);
         return janas_api_fail(JANAS_LLM_EOPEN, "%s: %s", path, err);
     }
+#if defined(_WIN64) && defined(__x86_64__)
+    if (guarded)
+        cache = request.cache;
+#endif
     llm->has_mtp = janas_llm_model_has_mtp(llm->m);
     if (p.draft_path) {
         /* the drafting model borrows the target's threads: two pools of

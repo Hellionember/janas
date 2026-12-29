@@ -40,6 +40,7 @@
 #include "ple_win.h"
 #include "ple_q1.h"
 #include "expert_cache_layout.h"
+#include "win_budget.h"
 
 static int meta_u32(struct janas_llm_model *m, const char *suffix, uint32_t *v)
 {
@@ -978,6 +979,33 @@ float *janas_m_out_alloc(struct janas_llm_model *m, size_t bytes)
     return out_alloc(m, bytes);
 }
 
+#if defined(_WIN64) && defined(__x86_64__)
+/* Sample as late as possible before the resident allocation. Repeat if
+   the reservation fails, while falling back is still inexpensive. */
+static int admit(const struct janas_budget_model *shape,
+                 const struct janas_budget_request *q, int sparse,
+                 const char *phase, struct janas_budget_result *plan, char *err,
+                 size_t err_len)
+{
+    struct janas_budget_memory mem;
+    if (janas_budget_memory(&mem)) {
+        snprintf(err, err_len, "commit guard: memory counters unavailable");
+        return -1;
+    }
+    if (janas_budget_plan(&mem, shape, q, sparse, plan, err, err_len))
+        return -1;
+    if (!plan->fits) {
+        snprintf(
+            err, err_len,
+            "commit guard: defer %s; short by RAM %llu bytes, Commit %llu bytes after reserve",
+            phase, (unsigned long long)plan->ram_short,
+            (unsigned long long)plan->commit_short);
+        return -1;
+    }
+    return 0;
+}
+#endif
+
 struct janas_llm_model *janas_llm_model_load(const char *path,
                                              const struct janas_llm_options *o,
                                              char *err, size_t err_len)
@@ -1166,6 +1194,24 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     /* LookAtMyQuant's weights too: their products on the GPU
        (gpu_lamq.c), never the whole token */
     int want_gpu = ge ? atoi(ge) > 0 : o->use_gpu;
+#if defined(_WIN64) && defined(__x86_64__)
+    struct janas_budget_model shape;
+    struct janas_budget_result plan = {0};
+    struct janas_llm_options approved;
+    if (o->budget) {
+        const char *sp = getenv("JANAS_PLE_SPARSE");
+        if (want_gpu || !o->no_npu || !m->a->hc || !m->ng_tab ||
+            m->ng_tab != m->ple_tok) {
+            snprintf(err, err_len,
+                     "commit guard: requires CPU and Qwen4-HC disk PLE");
+            goto fail;
+        }
+        if (janas_budget_model(&m->j, o->budget, &shape, err, err_len) ||
+            admit(&shape, o->budget, !sp || !strcmp(sp, "1"), "load", &plan,
+                  err, err_len))
+            goto fail;
+    }
+#endif
     if (want_gpu) {
         /* the reason is kept: a tester with a GPU the engine does not take
            has to be able to tell a build without GPU support from a driver
@@ -1214,6 +1260,20 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         (o->no_npu || (ne && !strcmp(ne, "0"))))
         m->resident = janas_ple_reserve(&m->j, m->ple_tok, skip_a, skip_b,
                                         &m->resident_reservation);
+    if (o->budget) {
+        if (!m->resident && plan.sparse &&
+            admit(&shape, o->budget, 0, "PLE fallback", &plan, err, err_len))
+            goto fail;
+        approved = *o;
+        approved.cache_bytes = plan.cache;
+        o->budget->cache = plan.cache;
+        o = &approved;
+        fprintf(
+            stderr,
+            "janas: commit guard: %s, cache budget %llu bytes, reserve %llu bytes\n",
+            plan.sparse ? "disk PLE, sparse" : "ordinary allocation",
+            (unsigned long long)plan.cache, (unsigned long long)plan.reserve);
+    }
 #endif
     /* on 2 MB boundaries: see janas_m_huge_pages */
     if (!m->resident &&
@@ -1783,6 +1843,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     /* A full cache can use exact GGUF slot sizes without changing any
        eviction decisions. Never select the experimental partial split. */
     int try_full = 0, used_full = 0;
+    uint64_t cache_limit = o->cache_bytes;
 #if defined(_WIN64) && defined(__x86_64__)
     const char *ec = getenv("JANAS_EXPERT_CLASSES");
     try_full = ec && !strcmp(ec, "full") && !want_gpu && !m->gpu &&
@@ -1790,15 +1851,50 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                !o->mtp_path && !m->mtp_open && m->exp_level == 3 &&
                !m->exp_planes && !m->lamq && !o->iq_fast && !m->j.slot_grow &&
                !m->miss_skip && m->k_use == m->k;
+    if (o->budget) {
+        /* Reading the resident tensors can take time. Do not spend the
+           margin if another application consumed it during that read. */
+        struct janas_budget_memory now;
+        uint64_t arena = plan.required - plan.fixed;
+        if (janas_budget_memory(&now)) {
+            snprintf(err, err_len,
+                     "commit guard: counters unavailable before expert cache");
+            goto fail;
+        }
+        if (now.ram < arena + plan.reserve ||
+            now.commit < arena + plan.reserve) {
+            snprintf(
+                err, err_len,
+                "commit guard: defer before expert cache (%s below reserve plus arena)",
+                now.ram < arena + plan.reserve ? "RAM" : "Commit");
+            goto fail;
+        }
+        if (plan.grouped) {
+            /* The budget may be larger than the exact layout. Bound a
+               possible fallback allocation too, and report it below. */
+            cache_limit = plan.used;
+            if (!try_full) {
+                snprintf(err, err_len,
+                         "commit guard: exact layout no longer eligible");
+                goto fail;
+            }
+        }
+    }
 #endif
     if (try_full)
         m->cache = janas_expert_cache_create_full(
-            &m->j, m->j.h.n_layer, m->n_layer, o->cache_bytes, m->exp_level,
-            m->io, err, err_len, &used_full);
+            &m->j, m->j.h.n_layer, m->n_layer, cache_limit, m->exp_level, m->io,
+            err, err_len, &used_full);
     else
         m->cache = janas_expert_cache_create_split(
             &m->j, m->mtp_own_cache ? m->n_layer : m->j.h.n_layer, m->n_layer,
             o->cache_bytes, m->exp_level, m->io, err, err_len);
+#if defined(_WIN64) && defined(__x86_64__)
+    if (o->budget && plan.grouped && m->cache && !used_full) {
+        snprintf(err, err_len, "commit guard: exact layout allocation failed");
+        goto fail;
+    }
+#endif
     if (m->cache && used_full)
         fprintf(stderr, "janas: full GGUF placement in %d size classes\n",
                 janas_expert_cache_classes(m->cache));

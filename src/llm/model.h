@@ -15,6 +15,7 @@
 
 #include "expert_cache.h"
 
+struct janas_budget_request;
 struct janas_llm_options {
     uint64_t cache_bytes; /* RAM for routed experts */
     uint32_t n_ctx;       /* KV cache length in tokens */
@@ -78,6 +79,11 @@ struct janas_llm_options {
                            AVX2        and no card of its own (janas_llm_open asks for
                            the        highest level at which the memory holds them        all)
                          */
+#if defined(_WIN64) && defined(__x86_64__)
+    /* Modified 2026-12-29: owned by the caller for this open only.
+       On success cache holds the selected CPU budget. */
+    struct janas_budget_request *budget;
+#endif
 };
 
 struct janas_llm_model;

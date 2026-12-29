@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
-   Copyright (C) 2026 Maurizio Cammalleri */
+   Copyright (C) 2026 Maurizio Cammalleri
+   Modified 2026-12-29: guard the Vulkan-only test. */
 /*
  * test_gpu_selfcheck_wrong.c - the GPU's self-check (src/llm/gpu_selfcheck.c)
  * against drivers that get some products wrong, as JANAS_GPU_CHECK_WRONG
@@ -27,6 +28,7 @@
 #include "common/catalog.h"
 #include "llm/bf16.h"
 #include "llm/gpu.h"
+#if defined(JANAS_GPU_SPV) && __has_include(<vulkan/vulkan.h>)
 #include "llm/gpu_impl.h"
 #include "llm/quant.h"
 
@@ -200,3 +202,11 @@ int main(void)
            failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }
+
+#else
+int main(void)
+{
+    printf("test_gpu_selfcheck_wrong: built without Vulkan, skipped\n");
+    return 0;
+}
+#endif

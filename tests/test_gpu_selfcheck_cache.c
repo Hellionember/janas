@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
-   Copyright (C) 2026 Maurizio Cammalleri */
+   Copyright (C) 2026 Maurizio Cammalleri
+   Modified 2026-12-29: guard the Vulkan-only test. */
 /*
  * test_gpu_selfcheck_cache.c - the GPU's self-check read back from its
  * cache file (src/llm/gpu_selfcheck.c) when the file lists more types to
@@ -17,6 +18,7 @@
 
 #include "common/catalog.h"
 #include "llm/gpu.h"
+#if defined(JANAS_GPU_SPV) && __has_include(<vulkan/vulkan.h>)
 #include "llm/gpu_impl.h"
 
 int main(void)
@@ -81,3 +83,11 @@ int main(void)
         printf("test_gpu_selfcheck_cache: ok\n");
     return fail;
 }
+
+#else
+int main(void)
+{
+    printf("test_gpu_selfcheck_cache: built without Vulkan, skipped\n");
+    return 0;
+}
+#endif

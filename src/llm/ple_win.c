@@ -16,9 +16,9 @@
 /* The JNS parser bounds individual tensors, but does not rule out aliases.
    Only skip whole pages belonging exclusively to the terminal table.
    Check the loader's skip too: a read must never span a reserved page. */
-static int layout(const struct janas_jns *j,
-                  const struct janas_jns_tensor *table, uint64_t first,
-                  uint64_t last)
+int janas_ple_eligible(const struct janas_jns *j,
+                       const struct janas_jns_tensor *table, uint64_t first,
+                       uint64_t last)
 {
     const uint64_t page = JANAS_JNS_ALIGN, off = j->h.resident_offset,
                    size = j->h.resident_bytes;
@@ -43,7 +43,9 @@ static int layout(const struct janas_jns *j,
                  !strcmp(t->name, table->name))
             return 0;
     }
-    return found;
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return found && info.dwPageSize == JANAS_JNS_ALIGN;
 }
 
 uint8_t *janas_ple_reserve(const struct janas_jns *j,
@@ -52,11 +54,7 @@ uint8_t *janas_ple_reserve(const struct janas_jns *j,
 {
     *base = NULL;
     const char *e = getenv("JANAS_PLE_SPARSE");
-    if ((e && atoi(e) <= 0) || !layout(j, table, first, last))
-        return NULL;
-    SYSTEM_INFO info;
-    GetSystemInfo(&info);
-    if (info.dwPageSize != JANAS_JNS_ALIGN)
+    if ((e && atoi(e) <= 0) || !janas_ple_eligible(j, table, first, last))
         return NULL;
 
     size_t bytes = j->h.resident_bytes;

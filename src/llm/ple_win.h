@@ -10,6 +10,12 @@
 #ifdef _WIN64
 #include "jns.h"
 
+/* Check the same terminal layout and Windows page size without
+   reserving an address range. Independent of JANAS_PLE_SPARSE. */
+int janas_ple_eligible(const struct janas_jns *j,
+                       const struct janas_jns_tensor *table, uint64_t first,
+                       uint64_t last);
+
 /* [first, last) is the loader's actual skip, relative to the resident
    region. NULL leaves no reservation and asks for the usual allocator.
    On success release *base, never the aligned working pointer. */

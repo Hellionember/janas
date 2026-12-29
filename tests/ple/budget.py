@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Hellionember
+"""Check janas-memory on generated files, without any inference."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+import generate
+
+
+def run(exe, work):
+    base = {k: v for k, v in os.environ.items() if not k.startswith("JANAS_")}
+
+    def query(path, *args, settings=None, invalid=False):
+        result = subprocess.run(
+            [exe, path, *args, "--json"], cwd=work, capture_output=True,
+            env={**base, **(settings or {})}, timeout=15,
+        )
+        if invalid:
+            if result.returncode != 2 or result.stdout:
+                raise RuntimeError(f"Expected refusal for {args}: {result}")
+            return result.stderr
+        if result.returncode not in (0, 3):
+            raise RuntimeError(result.stderr.decode(errors="replace"))
+        data = json.loads(result.stdout)
+        selected = data[data["selected"]]
+        assert data["estimate_only"] and selected["fits"] == (result.returncode == 0)
+        for key in ("sparse", "ordinary"):
+            r = data[key]
+            if r is None:
+                continue
+            need = r["required_bytes"] + r["reserve_bytes"]
+            assert r["ram_short_bytes"] == max(0, need - data["physical_available_bytes"])
+            assert r["commit_short_bytes"] == max(0, need - data["commit_available_bytes"])
+            assert r["fits"] == (r["ram_short_bytes"] == r["commit_short_bytes"] == 0)
+        return data
+
+    def snapshot():
+        return {f.name: hashlib.sha256(f.read_bytes()).digest() for f in work.iterdir()}
+
+    cases = []
+    for fmt in ("q1", "iq4nl", "lamq"):
+        for shared in (False, True):
+            path = work / f"{fmt}-{shared}.jns"
+            path.write_bytes(generate.generate(fmt, shared=shared))
+            cases.append((path, shared))
+        if fmt != "lamq":
+            cases.append((generate.split(work / fmt, fmt), False))
+    before = snapshot()
+    for path, shared in cases:
+        data = query(path, "--ctx", "64", "--classes", "full", "--cache-mib", "4")
+        assert data["sparse_available"] != shared
+        assert data["components"]["total_slots"] == 1
+        assert data["ordinary"]["cache_bytes"] == 4 << 20
+        assert data["ordinary"]["slots"] == 1 and not data["ordinary"]["grouped"]
+        if shared:
+            assert data["selected"] == "ordinary" and data["sparse"] is None
+        else:
+            assert data["selected"] == "sparse"
+            skipped = data["components"]["skip_bytes"]
+            assert skipped == data["components"]["table_bytes"] // 4096 * 4096
+            assert data["ordinary"]["fixed_bytes"] - data["sparse"]["fixed_bytes"] >= skipped
+        data = query(path, "--ctx", "64", "--reserve-mib", "16777216",
+                     settings={"JANAS_PLE_SPARSE": "0", "JANAS_KV": "k8v4"})
+        assert data["selected"] == "ordinary" and not data["ordinary"]["fits"]
+        assert data["kv"] == "k8v4"
+    fixture = cases[0][0]
+    assert b"no truncation" in query(fixture, "--ctx", "65", invalid=True)
+    for args in (("--ctx", "0"), ("--ctx", "4294967296"), ("--cache-mib", "-1"),
+                 ("--reserve-mib", "17592186044416"), ("--ctx", "32", "--ctx", "64"),
+                 ("--classes", "partial"), ("--kv", "bad"), ("--json",)):
+        query(fixture, *args, invalid=True)
+    query(fixture, "--ctx", "64", settings={"JANAS_PLE_SPARSE": "bad"}, invalid=True)
+    assert snapshot() == before
+    print("Preflight: 8 fixtures, 16 reports, 10 refusals, inputs unchanged")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe", type=Path, nargs="?", default=Path(__file__).resolve().parents[2]
+                        / "bin" / "x86_64-windows" / "janas-memory.exe")
+    if not __debug__:
+        raise SystemExit("Run without -O so assertions are enabled")
+    with tempfile.TemporaryDirectory(prefix="janas-budget-") as tmp:
+        run(parser.parse_args().exe.resolve(strict=True), Path(tmp).resolve())

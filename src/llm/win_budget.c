@@ -40,8 +40,12 @@ const char *janas_budget_experts(int guarded, struct janas_budget_request *q)
     const char *d = getenv("JANAS_EXPERT_DYNAMIC");
     if (d && strcmp(d, "0") && strcmp(d, "1"))
         return "JANAS_EXPERT_DYNAMIC must be 0 or 1";
+    const char *h = getenv("JANAS_HOT_IQ");
+    if (h && strcmp(h, "0") && strcmp(h, "1"))
+        return "JANAS_HOT_IQ must be 0 or 1";
     q->dynamic = d && !strcmp(d, "1");
-    if (q->dynamic && !guarded)
+    q->hot_iq = h && !strcmp(h, "1");
+    if ((q->dynamic || q->hot_iq) && !guarded)
         return "paged experts require JANAS_COMMIT_GUARD=1";
     return NULL;
 }
@@ -131,7 +135,16 @@ int janas_budget_plan(const struct janas_budget_memory *mem,
     uint64_t base = plus(r->fixed, r->reserve);
     uint64_t limit = smaller(mem->ram, mem->commit);
     uint64_t at_least = m->least * m->slot;
-    uint64_t all = q->full && m->grouped ? m->grouped : m->room;
+    uint64_t all = (q->full || q->dynamic) && m->grouped ? m->grouped : m->room;
+    if (q->hot_iq && !(q->full && m->grouped)) {
+        /* Copy allowance is at most 1/8 of the total, so there is no use
+           pricing more than 8/7 of full raw placement. Honour explicit
+           headroom. Never raise automatic sizing beyond ordinary room. */
+        all = plus(all, all / 7);
+        if (!q->cache)
+            all = smaller(all, m->room);
+        all = all / JANAS_JNS_ALIGN * JANAS_JNS_ALIGN;
+    }
     if (q->cache) {
         if (q->cache < at_least && q->cache < all)
             return bad(err, len,
@@ -156,6 +169,12 @@ int janas_budget_plan(const struct janas_budget_memory *mem,
     r->grouped = q->full && m->grouped && r->cache >= m->grouped;
     r->slots = r->grouped ? m->keys : smaller(m->keys, r->cache / m->slot);
     r->used = r->grouped ? m->grouped : r->slots * m->slot;
+    if ((q->dynamic || q->hot_iq) && !r->grouped) {
+        /* A smaller slot or an IQ view may use the last few pages. */
+        r->used = smaller(r->cache, all) / JANAS_JNS_ALIGN * JANAS_JNS_ALIGN;
+        if (q->dynamic && m->grouped && r->used >= m->grouped)
+            r->slots = m->keys;
+    }
     uint64_t arena = huge_charge(plus(r->used, JANAS_ARENA_GUARD));
     r->required = plus(r->fixed, arena);
     uint64_t need = plus(r->required, r->reserve);
@@ -233,7 +252,7 @@ int janas_budget_model(const struct janas_jns *j,
             return -1;
         }
     }
-    if (q->dynamic && !j->gg)
+    if ((q->dynamic || q->hot_iq) && !j->gg)
         return bad(err, len, "paged experts require Qwen4-HC GGUF");
     const uint64_t layers = j->h.n_layer, dm = j->h.d_model, ne = j->h.n_expert,
                    k = j->h.n_expert_used, ctx = q->ctx;
@@ -373,14 +392,17 @@ int janas_budget_model(const struct janas_jns *j,
     /* Allow for cache indices and queued reads even if every key fits.
        256 MiB is a policy margin for metadata, runtime, workers and
        transients, not a measured upper bound for arbitrary applications. */
-    m->margin = plus(256 * MIB + 8 * emb->dims[1] +
-                         m->keys * (64 + 3 * sizeof(struct janas_ec_read)),
-                     extra);
-    /* Charge indices for all keys above, even with partial placement. The
-       extra metadata is bounded per slot and per layer. The page budget
-       itself stays at r->used, including all GGUF read padding. */
-    if (q->dynamic)
-        m->margin = plus(m->margin, 64 * 1024 + m->keys * 16 + layers * 16);
+    uint64_t indices = m->keys * (64 + 3 * sizeof(struct janas_ec_read));
+    /* Count these allocations in the initial estimate. They are still
+       pending at the second sample, after reading the resident weights.
+       The raw and hot weight pages share a separate limit, r->used. */
+    if (q->dynamic || q->hot_iq) {
+        indices += 64 * 1024 + m->keys * 16 + layers * 16;
+        if (q->hot_iq)
+            indices += m->keys * 64 + layers * 128;
+        m->page_indices = indices;
+    }
+    m->margin = plus(256 * MIB + 8 * emb->dims[1] + indices, extra);
     return 0;
 }
 #endif

@@ -10,6 +10,7 @@
 
 #include "expert_cache_impl.h"
 #include "expert_cache_layout.h"
+#include "expert_hot.h"
 
 #include "common/aligned.h"
 #include "common/reopen.h"
@@ -175,29 +176,42 @@ static void touch(struct janas_expert_cache *c, int32_t s)
  * (see lhead). A key goes to its class alone: a class never takes another
  * class's slot.
  */
-static int32_t victim(struct janas_expert_cache *c, int k)
+static int32_t choose_victim(const struct janas_expert_cache *c, int k,
+                             int prefer_layers, int32_t keep)
 {
     const struct janas_ec_slots *cl = &c->cls[k];
-    if (cl->filled == (size_t)cl->n && cl->last_pass_asked > (uint64_t)cl->n) {
+    if (prefer_layers) {
         uint32_t nl = c->n_layer;
         const int32_t *lt = c->ltail + (size_t)k * (nl + 1);
         for (uint32_t d = 0; d < nl; d++) {
             uint32_t l = (c->cur_layer + nl - d) % nl;
             for (int32_t s = lt[l]; s != NONE; s = c->lprev[s])
-                if (c->stamp[s] != c->request && !c->pf_flag[s])
+                if (s != keep && c->stamp[s] != c->request && !c->pf_flag[s])
                     return s;
         }
     }
     for (int32_t s = cl->tail; s != NONE; s = c->prev[s])
-        if (c->stamp[s] != c->request && !c->pf_flag[s])
+        if (s != keep && c->stamp[s] != c->request && !c->pf_flag[s])
             return s;
     return NONE;
+}
+
+static int32_t victim(struct janas_expert_cache *c, int k)
+{
+    const struct janas_ec_slots *cl = &c->cls[k];
+    int full =
+        cl->filled == (size_t)cl->n && cl->last_pass_asked > (uint64_t)cl->n;
+    return choose_victim(c, k, full, NONE);
 }
 
 /* Slot s given to key k: the expert it held, if any, is no longer there. */
 static void take_slot(struct janas_expert_cache *c, int32_t s, int64_t k)
 {
     if (c->key[s] != NONE) {
+#if defined(_WIN64) && defined(__x86_64__)
+        if (c->pages && c->pages->prepared)
+            janas_ec_hot_forget(c, s);
+#endif
         c->where[c->key[s]] = NONE;
         layer_unlink(c, s);
     } else {
@@ -215,6 +229,10 @@ void janas_ec_drop_slot(struct janas_expert_cache *c, int32_t s)
 {
     if (s == NONE || c->key[s] == NONE)
         return;
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages && c->pages->prepared)
+        janas_ec_hot_forget(c, s);
+#endif
     c->where[c->key[s]] = NONE;
     layer_unlink(c, s);
     c->key[s] = NONE;
@@ -233,15 +251,13 @@ void janas_ec_drop_slot(struct janas_expert_cache *c, int32_t s)
 }
 
 #if defined(_WIN64) && defined(__x86_64__)
-/* The page cache has one LRU of occupied slots and a separate free list.
-   Both replacement and budget recovery skip the current request's slots. */
-static int32_t page_victim(const struct janas_expert_cache *c, int32_t from,
-                           int32_t keep)
+/* Reuse Janas' layer-aware choice when a pass exceeds the page budget.
+   Compare byte charges: the address count can exceed physical capacity.
+   keep is the slot whose prefix we intend to grow. */
+static int32_t page_victim(const struct janas_expert_cache *c, int32_t keep)
 {
-    for (int32_t s = from; s != NONE; s = c->prev[s])
-        if (s != keep && c->stamp[s] != c->request)
-            return s;
-    return NONE;
+    return choose_victim(c, 0, c->pages->last_pass_bytes > c->pages->limit,
+                         keep);
 }
 
 static int page_room(struct janas_expert_cache *c, uint64_t extra, int32_t keep)
@@ -252,29 +268,19 @@ static int page_room(struct janas_expert_cache *c, uint64_t extra, int32_t keep)
         return 0;
 
     /* Avoid evictions for a request that cannot fit even after reclaim. */
-    for (int32_t s = page_victim(c, c->cls[0].tail, keep);
-         s != NONE && room < extra; s = page_victim(c, c->prev[s], keep))
-        room += p->slot_bytes[s];
+    for (int32_t s = c->cls[0].tail; s != NONE && room < extra; s = c->prev[s])
+        if (s != keep && c->stamp[s] != c->request && !c->pf_flag[s])
+            room += p->slot_bytes[s];
     if (room < extra)
         return -1;
 
     while (extra > p->limit - p->raw - p->hot) {
-        int32_t s = page_victim(c, c->cls[0].tail, keep);
+        int32_t s = page_victim(c, keep);
         if (s == NONE)
             return -1;
         janas_ec_drop_slot(c, s);
     }
     return 0;
-}
-
-int janas_ec_pages_room(struct janas_expert_cache *c, uint64_t extra)
-{
-    const struct janas_ec_pages *p = c->pages;
-    if (!p || c->outstanding)
-        return -1;
-    if (janas_ec_holds_all(c) && extra > p->limit - p->raw - p->hot)
-        return -1;
-    return page_room(c, extra, NONE);
 }
 
 uint64_t janas_ec_pages_need(const struct janas_expert_cache *c, uint32_t layer,
@@ -302,7 +308,7 @@ static int32_t page_slot(struct janas_expert_cache *c, uint32_t layer)
     /* If a free slot would require eviction, reuse the cold slot's pages
        directly instead. Growing or shrinking only changes its tail. */
     if (s == NONE || charge > p->slot_bytes[s] + (p->limit - p->raw - p->hot)) {
-        int32_t cold = page_victim(c, c->cls[0].tail, NONE);
+        int32_t cold = page_victim(c, NONE);
         if (cold != NONE)
             s = cold;
     }
@@ -981,6 +987,7 @@ void janas_expert_cache_destroy(struct janas_expert_cache *c)
                     (unsigned long long)c->pages->peak,
                     (unsigned long long)c->pages->limit,
                     (unsigned long long)c->pages->raw);
+        janas_ec_hot_free(c);
         janas_ec_pages_free(c->pages, c->arena);
     } else
 #endif
@@ -1409,6 +1416,20 @@ static int begin_req(struct janas_expert_cache *c, uint32_t layer,
         c->request = 1;
     }
     /* a layer before the last one asked: a new pass */
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages) {
+        struct janas_ec_pages *p = c->pages;
+        if (layer < c->cur_layer) {
+            p->last_pass_bytes = p->pass_bytes;
+            p->pass_bytes = 0;
+        }
+        /* n was bounded by request_max before taking the lock. */
+        uint64_t bytes = p->layer_bytes[layer] * n;
+        p->pass_bytes = bytes > UINT64_MAX - p->pass_bytes
+                            ? UINT64_MAX
+                            : p->pass_bytes + bytes;
+    }
+#endif
     if (layer < c->cur_layer)
         for (int k = 0; k < c->n_cls; k++) {
             c->cls[k].last_pass_asked = c->cls[k].pass_asked;
@@ -1463,6 +1484,10 @@ static int begin_req(struct janas_expert_cache *c, uint32_t layer,
         if (c->pf_n[p] &&
             (c->pf_layer[p] < layer || c->pf_layer[p] > layer + 1))
             pf_settle(c, p); /* the unused ones: last in line, free to go */
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages && c->pages->prepared)
+        janas_ec_hot_prepare(c, layer, ids, n);
+#endif
     int queued = 0;
     for (size_t i = 0; i < n; i++)
         if (s[i] == NONE) {

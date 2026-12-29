@@ -27,6 +27,7 @@
 #include "llm/arch.h"
 #include "llm/attention.h"
 #include "llm/expert_cache.h"
+#include "llm/expert_pages.h"
 #include "llm/generate.h"
 #include "llm/gpu.h"
 #include "llm/jns.h"
@@ -742,8 +743,8 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
     if (cache_error)
         return janas_api_fail(JANAS_LLM_EINVAL, "%s", cache_error);
 #else
-    const char *d = getenv("JANAS_EXPERT_DYNAMIC");
-    if (d && strcmp(d, "0"))
+    const char *d = getenv("JANAS_EXPERT_DYNAMIC"), *h = getenv("JANAS_HOT_IQ");
+    if ((d && strcmp(d, "0")) || (h && strcmp(h, "0")))
         return janas_api_fail(JANAS_LLM_EINVAL,
                               "paged experts require Windows x86-64");
 #endif
@@ -1040,7 +1041,17 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
        over, or how much of it is read from the disk as it is needed */
     char warm[256] = "";
     uint64_t warm_n = janas_llm_model_warm(llm->m, NULL), held = 0, all = 0;
-    if (janas_llm_model_in_memory(llm->m, &held, &all)) {
+    uint64_t page_limit = 0;
+#if defined(_WIN64) && defined(__x86_64__)
+    struct janas_ec_page_usage pages;
+    if (janas_ec_pages_usage(janas_llm_model_cache(llm->m), &pages))
+        page_limit = pages.limit;
+#endif
+    if (page_limit) {
+        snprintf(warm, sizeof(warm),
+                 ", experts read on demand (page limit %llu bytes)",
+                 (unsigned long long)page_limit);
+    } else if (janas_llm_model_in_memory(llm->m, &held, &all)) {
         snprintf(warm, sizeof(warm),
                  ", the whole model in memory (%.1f GB)%s%s",
                  (double)(e.resident + all) / 1e9,

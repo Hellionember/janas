@@ -90,6 +90,10 @@ int main(int argc, char **argv)
     check(argv[1], &p, "JANAS_COMMIT_GUARD");
     CHECK(!samples && !attempts);
     _putenv_s("JANAS_EXPERT_DYNAMIC", "0");
+    _putenv_s("JANAS_HOT_IQ", "1");
+    check(argv[1], &p, "JANAS_COMMIT_GUARD");
+    CHECK(!samples && !attempts);
+    _putenv_s("JANAS_HOT_IQ", "0");
     check(argv[1], &p, NULL);
     CHECK(!samples);
     _putenv_s("JANAS_COMMIT_GUARD", "1");

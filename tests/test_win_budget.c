@@ -62,6 +62,36 @@ int main(void)
     q.full = 0;
     CHECK(PLAN(1) == 0 && r.fits && !r.grouped && r.slots == 8903 &&
           r.used == 8903 * m.slot);
+    /* A pool can fit every raw slot at the exact byte total without
+       rounding down to a whole number of the largest slots. */
+    q.dynamic = 1;
+    q.cache = m.grouped;
+    CHECK(PLAN(1) == 0 && r.fits && !r.grouped && r.used == m.grouped &&
+          r.slots == m.keys);
+    q.cache--;
+    CHECK(PLAN(1) == 0 && r.used == m.grouped - 4096 && r.slots < m.keys);
+    q.cache = 0;
+    CHECK(PLAN(1) == 0 && r.cache == m.grouped && r.used == m.grouped);
+    q.hot_iq = 1;
+    q.cache = m.grouped + 32 * 4096 + 17;
+    CHECK(PLAN(1) == 0 && r.fits && r.used == m.grouped + 32 * 4096 &&
+          r.slots == m.keys);
+    q.dynamic = 0;
+    q.cache = m.slot * m.least + 8 * 4096 + 256;
+    CHECK(PLAN(1) == 0 && r.fits && r.slots == m.least &&
+          r.used == m.slot * m.least + 8 * 4096);
+    q.cache = m.room + 32 * 4096;
+    CHECK(PLAN(1) == 0 && r.fits && r.used == q.cache && r.slots == m.keys);
+    q.cache = m.room * 2;
+    CHECK(PLAN(1) == 0 && r.fits &&
+          r.used == (m.room + m.room / 7) / 4096 * 4096);
+    q.full = q.dynamic = 1;
+    CHECK(PLAN(1) == 0 && r.fits && r.grouped && r.used == m.grouped);
+    q.full = q.dynamic = 0;
+    /* No automatic increase over the ordinary room on a uniform model. */
+    q.cache = 0;
+    CHECK(PLAN(1) == 0 && r.fits && r.used == m.room);
+    q.hot_iq = 0;
     q.full = 1;
     q.cache = m.grouped - 1;
     CHECK(PLAN(1) == 0 && r.fits && !r.grouped);

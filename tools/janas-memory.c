@@ -7,6 +7,7 @@
 #include <string.h>
 #if defined(_WIN64) && defined(__x86_64__)
 #include "llm/chat.h"
+#include "llm/expert_hot.h"
 #include "llm/jns.h"
 #include "llm/kv_format.h"
 #include "llm/win_budget.h"
@@ -21,7 +22,8 @@ static void help(FILE *f)
           "reserve and cache, KV 8 and standard slots. JANAS_KV,\n"
           "JANAS_EXPERT_CLASSES and JANAS_PLE_SPARSE are honored.\n"
           "With JANAS_COMMIT_GUARD=1 use JANAS_GPU=0 and JANAS_NPU=0.\n"
-          "JANAS_EXPERT_DYNAMIC=1 requires this guard and a GGUF.\n"
+          "JANAS_EXPERT_DYNAMIC=1 or JANAS_HOT_IQ=1 requires this guard\n"
+          "and a GGUF. The estimate includes extra index memory.\n"
           "Exit status: 0 estimated fit, 3 defer, 2 invalid or unknown.\n",
           f);
 }
@@ -42,9 +44,36 @@ static int number(const char *s, uint64_t max, uint64_t *v)
     *v = n;
     return 0;
 }
-static void result_json(const struct janas_budget_result *r)
+static const char *layout(const struct janas_budget_result *r,
+                          const struct janas_budget_request *q)
 {
-    printf("{\"reserve_bytes\":%" PRIu64 ",\"fixed_bytes\":%" PRIu64
+    if (r->grouped)
+        return "full";
+    return q->dynamic ? "paged-dynamic" : "paged-fixed";
+}
+
+static uint64_t hot_limit(const struct janas_budget_result *r,
+                          const struct janas_budget_request *q,
+                          const struct janas_budget_model *m)
+{
+    if (!q->hot_iq || r->grouped)
+        return 0;
+    uint64_t full = q->dynamic && m->grouped ? m->grouped : m->room;
+    uint64_t cap = janas_ec_hot_limit(r->used, full);
+    return cap / JANAS_JNS_ALIGN * JANAS_JNS_ALIGN;
+}
+
+static void result_json(const struct janas_budget_result *r,
+                        const struct janas_budget_request *q,
+                        const struct janas_budget_model *m)
+{
+    if (q->dynamic || q->hot_iq)
+        printf("{\"planned_layout\":\"%s\",\"hot_iq_ceiling_bytes\":%" PRIu64
+               ",",
+               layout(r, q), hot_limit(r, q, m));
+    else
+        putchar('{');
+    printf("\"reserve_bytes\":%" PRIu64 ",\"fixed_bytes\":%" PRIu64
            ",\"cache_bytes\":%" PRIu64 ",\"used_bytes\":%" PRIu64
            ",\"slots\":%" PRIu64 ",\"required_bytes\":%" PRIu64
            ",\"ram_short_bytes\":%" PRIu64 ",\"commit_short_bytes\":%" PRIu64
@@ -58,15 +87,24 @@ static double gib(uint64_t bytes)
     return (double)bytes / (1024.0 * MIB);
 }
 
-static void result_text(const char *name, const struct janas_budget_result *r)
+static void result_text(const char *name, const struct janas_budget_result *r,
+                        const struct janas_budget_request *q,
+                        const struct janas_budget_model *m)
 {
+    const char *kind = r->grouped ? "exact sizes" : "standard";
+    if (q->dynamic || q->hot_iq)
+        kind = layout(r, q);
     printf("\n%s  %s\n", name, r->fits ? "ESTIMATED FIT" : "DEFER");
     printf("  Fixed %.2f GiB   Cache allocation %.2f GiB   Total %.2f GiB\n"
            "  Cache budget %.2f GiB   Slots %" PRIu64 "   Layout %s\n"
            "  Keep free %.2f GiB   Minimum available %.2f GiB\n",
            gib(r->fixed), gib(r->required - r->fixed), gib(r->required),
-           gib(r->cache), r->slots, r->grouped ? "exact sizes" : "standard",
-           gib(r->reserve), gib(r->required + r->reserve));
+           gib(r->cache), r->slots, kind, gib(r->reserve),
+           gib(r->required + r->reserve));
+    if (q->dynamic || q->hot_iq)
+        printf("  Weight limit %" PRIu64 " bytes   Hot IQ ceiling %" PRIu64
+               " bytes within this limit\n",
+               r->used, hot_limit(r, q, m));
     if (r->ram_short)
         printf("  RAM short by %.2f GiB (%" PRIu64 " bytes)\n",
                gib(r->ram_short), r->ram_short);
@@ -244,20 +282,26 @@ int main(int argc, char **argv)
             m.margin, m.room, m.grouped, m.slot, m.keys, m.least,
             m.skip ? "true" : "false", selected ? "sparse" : "ordinary");
         if (m.skip)
-            result_json(&sparse);
+            result_json(&sparse, &q, &m);
         else
             printf("null");
+        if (q.dynamic || q.hot_iq)
+            printf(",\"cache_index_allowance_bytes\":%" PRIu64, m.page_indices);
         if (q.dynamic)
             printf(",\"expert_dynamic_requested\":true");
+        if (q.hot_iq)
+            printf(",\"hot_iq_requested\":true");
         printf(",\"ordinary\":");
-        result_json(&ordinary);
+        result_json(&ordinary, &q, &m);
         puts("}");
     } else {
         puts("Windows CPU memory estimate for one Qwen4-HC session\n"
              "Disk PLE, no MTP, IQ_FAST, GPU or NPU. No model was run.");
-        if (q.dynamic)
-            puts("Dynamic expert pages requested. Slots assume the largest "
-                 "expert unless exact full placement takes precedence.");
+        if (q.dynamic || q.hot_iq)
+            printf(
+                "Page options requested: dynamic=%d hot IQ=%d. Slots assume "
+                "the largest expert unless all fit. A ceiling does not guarantee IQ2 use.\n",
+                q.dynamic, q.hot_iq);
         printf("Context %" PRIu32 " tokens   KV %s   Cache %s   Classes %s\n",
                q.ctx, janas_kv_mode_name(m.kv_mode),
                q.cache ? "manual" : "auto",
@@ -278,10 +322,10 @@ int main(int argc, char **argv)
             printf(" or %.2f GiB with exact sizes", gib(m.grouped));
         puts(".");
         if (m.skip)
-            result_text("Sparse", &sparse);
+            result_text("Sparse", &sparse, &q, &m);
         else
             puts("Sparse allocation unavailable (no eligible PLE span).");
-        result_text("Ordinary", &ordinary);
+        result_text("Ordinary", &ordinary, &q, &m);
         printf("\nSelected path: %s%s\n", selected ? "sparse" : "ordinary",
                e && !strcmp(e, "0") ? " (JANAS_PLE_SPARSE=0)" : "");
         puts("Availability can change. Run the guard at load time.");

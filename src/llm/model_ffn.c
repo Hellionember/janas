@@ -19,6 +19,7 @@
 #include "common/pool.h"
 #include "common/sysinfo.h"
 #include "deltanet.h"
+#include "expert_hot.h"
 #include "tuner.h"
 #include "gpu.h"
 #include "matvec.h"
@@ -972,6 +973,17 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
                                             m->count[e],
                                             m->count[e + 1],
                                             (int)e};
+#if defined(_WIN64) && defined(__x86_64__)
+                    /* Modified 2026-12-29: only this run sees the prepared
+                       view. Pass zero holds the request lock and supplies
+                       ready hits. A final prompt fragment can also be one
+                       token, so the criterion is the product width. */
+                    if (!pass && n == 1 && cache == m->cache &&
+                        !m->calibrating) {
+                        struct expert_run *run = &runs[nr - 1];
+                        janas_ec_hot_apply(cache, l, e, run->base, &run->mx);
+                    }
+#endif
                 }
             if (nr && m->iqt) {
                 /* experts made over the first time (model_iqt.c) */

@@ -14,12 +14,13 @@ struct janas_budget_memory {
 struct janas_budget_request {
     uint64_t reserve, cache; /* zero means automatic */
     uint32_t ctx, min_block;
-    int kv_mode, full, dynamic;
+    int kv_mode, full, dynamic, hot_iq;
 };
 struct janas_budget_model {
     uint64_t resident, table, skip; /* skip is the eligible PLE page span */
     uint64_t kv, qsa, attention, state, scratch, margin;
     uint64_t room, grouped, slot, keys, least;
+    uint64_t page_indices; /* part of margin, pending at cache admission */
     int kv_mode;
 };
 struct janas_budget_result {

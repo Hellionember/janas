@@ -16,9 +16,11 @@ struct janas_ec_pages {
     uint64_t limit, raw, hot, peak;
     int dynamic;
     uint64_t full_bytes;
+    uint64_t pass_bytes, last_pass_bytes;
     uint64_t *layer_bytes; /* charge of an expert in each layer */
     uint64_t *slot_bytes;  /* currently committed prefix of each slot */
     int32_t free_head;
+    struct janas_ec_hot *prepared;
 };
 
 /* Snapshot between requests. A virtual slot is neither an occupied slot
@@ -36,9 +38,8 @@ janas_expert_cache_create_pages(const struct janas_jns *j, uint64_t budget,
                                 int dynamic, struct janas_pool *io, char *err,
                                 size_t err_len);
 
-/* Under api_lock, after all current hits have been stamped. */
-int janas_ec_pages_room(struct janas_expert_cache *c, uint64_t extra);
-/* Charge of distinct, currently missing experts (a validated request). */
+/* Under api_lock after stamping the hits. Charge the distinct, currently
+   missing experts in a validated request. */
 uint64_t janas_ec_pages_need(const struct janas_expert_cache *c, uint32_t layer,
                              const uint32_t *ids, size_t n);
 

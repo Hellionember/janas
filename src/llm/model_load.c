@@ -42,6 +42,7 @@
 #include "ple_q1.h"
 #include "expert_cache_layout.h"
 #include "expert_pages.h"
+#include "expert_hot.h"
 #include "win_budget.h"
 
 static int meta_u32(struct janas_llm_model *m, const char *suffix, uint32_t *v)
@@ -1858,7 +1859,9 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         /* Reading the resident tensors can take time. Do not spend the
            margin if another application consumed it during that read. */
         struct janas_budget_memory now;
-        uint64_t arena = plan.required - plan.fixed;
+        /* page_indices is included in fixed, but has yet to be allocated.
+           Admission already checked the full sum including the reserve. */
+        uint64_t arena = plan.required - plan.fixed + shape.page_indices;
         if (janas_budget_memory(&now)) {
             snprintf(err, err_len,
                      "commit guard: counters unavailable before expert cache");
@@ -1872,7 +1875,11 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                 now.ram < arena + plan.reserve ? "RAM" : "Commit");
             goto fail;
         }
-        if (o->budget->dynamic) {
+        int hot = o->budget->hot_iq && janas_ec_hot_supported();
+        if (o->budget->hot_iq && !hot)
+            fprintf(stderr,
+                    "janas: hot IQ inactive, AVX-VNNI kernel unavailable\n");
+        if (o->budget->dynamic || hot) {
             if (!cpu_slots || !m->j.gg) {
                 snprintf(err, err_len, "paged experts require CPU GGUF slots");
                 goto fail;
@@ -1886,10 +1893,16 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                     &m->j, plan.used, o->budget->dynamic, m->io, err, err_len);
                 if (!m->cache)
                     goto fail;
+                if (hot && !janas_ec_hot_start(m->cache)) {
+                    hot = 0;
+                    fprintf(stderr, "janas: no room or compatible IQ2 views, "
+                                    "using raw experts\n");
+                }
                 fprintf(stderr,
-                        "janas: dynamic expert pages, limit %llu bytes, "
-                        "demand reads only\n",
-                        (unsigned long long)plan.used);
+                        "janas: %s expert pages, limit %llu bytes, "
+                        "hot IQ %s, demand reads only\n",
+                        o->budget->dynamic ? "dynamic" : "fixed",
+                        (unsigned long long)plan.used, hot ? "on" : "off");
             }
         }
         if (plan.grouped) {

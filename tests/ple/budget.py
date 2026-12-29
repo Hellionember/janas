@@ -98,6 +98,31 @@ def run(exe, work):
     assert request["expert_dynamic_requested"] and "expert_dynamic_requested" not in fixed
     assert request["components"]["margin_bytes"] > fixed["components"]["margin_bytes"]
     assert request["sparse"]["used_bytes"] == fixed["sparse"]["used_bytes"]
+    assert request["sparse"]["planned_layout"] == "paged-dynamic"
+    assert request["sparse"]["hot_iq_ceiling_bytes"] == 0
+    assert "planned_layout" not in fixed["sparse"]
+    assert 0 < request["cache_index_allowance_bytes"] < request["components"]["margin_bytes"]
+    hot = {"JANAS_HOT_IQ": "1"}
+    assert b"JANAS_COMMIT_GUARD" in query(fixture, settings=hot, invalid=True)
+    assert b"JANAS_HOT_IQ" in query(
+        fixture, settings={**guarded, "JANAS_HOT_IQ": "2"}, invalid=True
+    )
+    for base_mode in ({}, pages):
+        both = query(gguf, "--ctx", "64", settings={**guarded, **base_mode, **hot})
+        assert both["hot_iq_requested"]
+        assert bool(both.get("expert_dynamic_requested")) == bool(base_mode)
+        assert both["components"]["margin_bytes"] > request["components"]["margin_bytes"]
+        assert both["sparse"]["used_bytes"] == fixed["sparse"]["used_bytes"]
+        expected = "paged-dynamic" if base_mode else "paged-fixed"
+        assert both["sparse"]["planned_layout"] == expected
+        assert both["sparse"]["hot_iq_ceiling_bytes"] == 0
+        more = query(gguf, "--ctx", "64", "--cache-mib", "4",
+                     settings={**guarded, **base_mode, **hot})
+        for item in (more["sparse"], more["ordinary"]):
+            raw = more["components"]["room_bytes"]
+            assert item["used_bytes"] > raw
+            cap = min(item["used_bytes"] - raw, item["used_bytes"] // 8)
+            assert item["hot_iq_ceiling_bytes"] == cap // 4096 * 4096
     good = query(fixture, "--ctx", "64", "--kv", "8",
                  settings={**guarded, "JANAS_KV": "8"})
     assert good["kv"] == "8"

@@ -20,6 +20,7 @@ static void help(FILE *f)
           "no MTP or GPU. No inference. Defaults are 16384 tokens, automatic\n"
           "reserve and cache, KV 8 and standard slots. JANAS_KV,\n"
           "JANAS_EXPERT_CLASSES and JANAS_PLE_SPARSE are honored.\n"
+          "With JANAS_COMMIT_GUARD=1 use JANAS_GPU=0 and JANAS_NPU=0.\n"
           "Exit status: 0 estimated fit, 3 defer, 2 invalid or unknown.\n",
           f);
 }
@@ -149,14 +150,31 @@ int main(int argc, char **argv)
     }
     if (!path || !*path)
         goto invalid;
+    const char *guard = getenv("JANAS_COMMIT_GUARD");
+    if (guard && strcmp(guard, "0")) {
+        if (strcmp(guard, "1")) {
+            fputs("JANAS_COMMIT_GUARD must be 0 or 1\n", stderr);
+            return 2;
+        }
+        const char *why =
+            janas_budget_profile(0, (seen & 16) ? q.kv_mode : JANAS_KV_AUTO);
+        if (why) {
+            fprintf(stderr, "commit guard: %s\n", why);
+            return 2;
+        }
+        e = getenv("JANAS_EXPERT_CLASSES");
+        if ((seen & 32) && e && q.full != !strcmp(e, "full")) {
+            fputs("JANAS_EXPERT_CLASSES conflicts with --classes\n", stderr);
+            return 2;
+        }
+    }
     if ((e = getenv("JANAS_KV"))) {
         int mode = janas_kv_mode_parse(e);
         if (mode < 0)
             goto invalid;
-        if ((seen & 16) && mode != q.kv_mode) {
-            fputs(
-                "JANAS_KV conflicts with --kv and overrides it at load time.\n",
-                stderr);
+        if ((seen & 16) && q.kv_mode != JANAS_KV_AUTO && mode != q.kv_mode) {
+            fputs("JANAS_KV conflicts with --kv. Choose one KV mode.\n",
+                  stderr);
             return 2;
         }
         q.kv_mode = mode;

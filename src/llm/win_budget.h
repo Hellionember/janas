@@ -27,6 +27,7 @@ struct janas_budget_result {
     uint64_t ram_short, commit_short;
     int grouped, sparse, fits;
 };
+const char *janas_budget_profile(int eco, int kv_mode);
 /* A snapshot is an estimate, never a promise of future availability. */
 int janas_budget_memory(struct janas_budget_memory *mem);
 int janas_budget_model(const struct janas_jns *j,

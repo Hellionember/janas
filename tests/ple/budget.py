@@ -79,11 +79,30 @@ def run(exe, work):
     query(fixture, "--ctx", "64", "--kv", "8", settings={"JANAS_KV": "fp16"}, invalid=True)
     query(fixture, "--ctx", "64", settings={"JANAS_ANA_FRAMES": "unused"}, invalid=True)
     query(fixture, "--ctx", "64", settings={"JANAS_LANGFIX": "unused"}, invalid=True)
+    guarded = {"JANAS_COMMIT_GUARD": "1", "JANAS_GPU": "0", "JANAS_NPU": "0"}
+    good = query(fixture, "--ctx", "64", "--kv", "8",
+                 settings={**guarded, "JANAS_KV": "8"})
+    assert good["kv"] == "8"
+    auto = query(fixture, "--ctx", "64", settings={**guarded, "JANAS_KV": "fp16"})
+    assert auto["kv"] == "fp16"
+    for var, value in (("JANAS_GPU", "1"), ("JANAS_NPU", "1"),
+                       ("JANAS_PLE_RAM", "1"), ("JANAS_MISS_SKIP", "0.1"),
+                       ("JANAS_IQ_FAST", "1"), ("JANAS_EXPERTS", "2"),
+                       ("JANAS_COMMIT_GUARD", "bad"), ("JANAS_EXPERT_CLASSES", "partial")):
+        query(fixture, "--ctx", "64", settings={**guarded, var: value}, invalid=True)
+    for var in ("JANAS_GPU", "JANAS_NPU"):
+        assert var.encode() in query(fixture, "--ctx", "64", invalid=True,
+                                     settings={k: v for k, v in guarded.items() if k != var})
+    query(fixture, "--ctx", "64", "--kv", "8", invalid=True,
+          settings={**guarded, "JANAS_KV": "fp16"})
+    query(fixture, "--ctx", "64", "--classes", "off", invalid=True,
+          settings={**guarded, "JANAS_EXPERT_CLASSES": "full"})
+    assert snapshot() == before
     baseline = query(fixture.as_posix(), "--ctx", "64")
     fixture.with_suffix(".vision.jns").write_bytes(generate.generate("q1", vision=True))
     with_sidecar = query(fixture.as_posix(), "--ctx", "64")
     assert with_sidecar["components"]["scratch_bytes"] > baseline["components"]["scratch_bytes"]
-    print("Preflight: 8 fixtures, 18 reports, 13 refusals, inputs unchanged, vision block checked")
+    print("Preflight: 8 fixtures, 20 reports, 25 refusals, inputs unchanged, vision block checked")
 
 
 if __name__ == "__main__":

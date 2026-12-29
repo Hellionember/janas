@@ -35,6 +35,36 @@ static int bad(char *err, size_t len, const char *why)
     return -1;
 }
 
+/* Common environment checks for a guarded API open and guarded preflight.
+   Only the API has an explicit ECO mode. An explicit KV choice must not
+   silently turn into another representation when reading JANAS_KV. */
+const char *janas_budget_profile(int eco, int kv_mode)
+{
+    const char *gpu = getenv("JANAS_GPU"), *npu = getenv("JANAS_NPU");
+    if (gpu ? strcmp(gpu, "0") != 0 : !eco)
+        return "set JANAS_GPU=0 for CPU only";
+    if (!npu || strcmp(npu, "0"))
+        return "set JANAS_NPU=0 for CPU only";
+    if (getenv("JANAS_EXPERTS"))
+        return "expert count overrides are unsupported";
+    const char *off[] = {"JANAS_PLE_RAM", "JANAS_IQ_FAST", "JANAS_MISS_SKIP",
+                         NULL};
+    for (int i = 0; off[i]; i++) {
+        const char *v = getenv(off[i]);
+        if (v && strcmp(v, "0"))
+            return "requires disk PLE, IQ_FAST off and no miss skipping";
+    }
+    const char *ec = getenv("JANAS_EXPERT_CLASSES"),
+               *sp = getenv("JANAS_PLE_SPARSE"), *kv = getenv("JANAS_KV");
+    int mode = janas_kv_mode_parse(kv);
+    if ((ec && strcmp(ec, "full") && strcmp(ec, "off")) ||
+        (sp && strcmp(sp, "0") && strcmp(sp, "1")) || (kv && mode < 0))
+        return "unknown cache, sparse reservation or KV option";
+    if (kv && kv_mode != JANAS_KV_AUTO && mode != kv_mode)
+        return "JANAS_KV conflicts with the requested KV mode";
+    return NULL;
+}
+
 int janas_budget_memory(struct janas_budget_memory *mem)
 {
     MEMORYSTATUSEX os = {.dwLength = sizeof(os)};

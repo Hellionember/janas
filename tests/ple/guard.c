@@ -89,6 +89,19 @@ int main(int argc, char **argv)
     check(argv[1], &p, NULL);
     CHECK(!samples);
     _putenv_s("JANAS_COMMIT_GUARD", "1");
+    /* An explicit KV choice must survive the transition from preflight
+       to the API. Reject a conflict before sampling or reserving. */
+    _putenv_s("JANAS_KV", "8");
+    p.kv_mode = JANAS_KV_FP16;
+    check(argv[1], &p, "JANAS_KV");
+    CHECK(!samples && !attempts);
+    p.kv_mode = JANAS_KV_8;
+    check(argv[1], &p, NULL);
+    CHECK(samples && attempts == 1);
+    p.kv_mode = JANAS_KV_AUTO;
+    check(argv[1], &p, NULL);
+    CHECK(samples && attempts == 1);
+    _putenv_s("JANAS_KV", "");
     snapshot.ram--;
     check(argv[1], &p, "RAM");
     CHECK(samples && !attempts);

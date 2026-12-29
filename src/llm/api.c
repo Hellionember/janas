@@ -703,29 +703,11 @@ static uint64_t mem_fixed(const struct mem_need *e,
 static const char *guard_profile(const struct janas_llm_params *p)
 {
 #if defined(_WIN64) && defined(__x86_64__)
-    const char *gpu = getenv("JANAS_GPU"), *npu = getenv("JANAS_NPU");
-    if (gpu ? strcmp(gpu, "0") != 0 : p->mode != JANAS_LLM_MODE_ECO)
-        return "set JANAS_GPU=0 for CPU only";
-    if (!npu || strcmp(npu, "0"))
-        return "set JANAS_NPU=0 for CPU only";
     if (p->mtp_path || p->draft_path)
         return "MTP or a draft model is outside the single-model profile";
-    if (p->min_quality == JANAS_LLM_QUALITY_LOWEST || getenv("JANAS_EXPERTS"))
-        return "automatic expert skipping or expert count overrides are unsupported";
-    const char *off[] = {"JANAS_PLE_RAM", "JANAS_IQ_FAST", "JANAS_MISS_SKIP",
-                         NULL};
-    for (int i = 0; off[i]; i++) {
-        const char *v = getenv(off[i]);
-        if (v && strcmp(v, "0"))
-            return "requires disk PLE, IQ_FAST off and no miss skipping";
-    }
-    const char *ec = getenv("JANAS_EXPERT_CLASSES"),
-               *sp = getenv("JANAS_PLE_SPARSE"), *kv = getenv("JANAS_KV");
-    if ((ec && strcmp(ec, "full") && strcmp(ec, "off")) ||
-        (sp && strcmp(sp, "0") && strcmp(sp, "1")) ||
-        (kv && janas_kv_mode_parse(kv) < 0))
-        return "unknown cache, sparse reservation or KV option";
-    return NULL;
+    if (p->min_quality == JANAS_LLM_QUALITY_LOWEST)
+        return "automatic expert skipping is unsupported";
+    return janas_budget_profile(p->mode == JANAS_LLM_MODE_ECO, p->kv_mode);
 #else
     (void)p;
     return "only supported on Windows x86-64";

@@ -1200,7 +1200,9 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
        requested GPU may still have failed to open: stay conservative. */
     const char *ne = getenv("JANAS_NPU");
     if (!want_gpu && !m->resident && !m->gpu && !m->ple_ram && m->a->hc &&
-        m->ngl && m->j.fd >= 0 && m->ng_tab && m->ng_tab == m->ple_tok &&
+        m->ng_tab && m->ng_tab == m->ple_tok &&
+        ((m->ngl && m->j.fd >= 0 && m->ng_tab->type == JANAS_LAMQ_PLE) ||
+         (!m->ngl && m->ng_tab->type == JANAS_IQ4_NL)) &&
         (o->no_npu || (ne && atoi(ne) <= 0)))
         m->resident = janas_ple_reserve(&m->j, m->ple_tok, skip_a, skip_b,
                                         &m->resident_reservation);

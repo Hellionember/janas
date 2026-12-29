@@ -5,6 +5,7 @@
 #include "ple_win.h"
 #include "expert_cache.h"
 #include "lamq.h"
+#include "quant.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,7 +21,8 @@ static int layout(const struct janas_jns *j,
 {
     const uint64_t page = JANAS_JNS_ALIGN, off = j->h.resident_offset,
                    size = j->h.resident_bytes;
-    if (!table || table->type != JANAS_LAMQ_PLE ||
+    if (!table ||
+        (table->type != JANAS_LAMQ_PLE && table->type != JANAS_IQ4_NL) ||
         strcmp(j->h.arch, "qwen4exp") ||
         strcmp(table->name, "per_layer_token_embd.weight") ||
         size > SIZE_MAX - JANAS_HUGE_PAGE || off > UINT64_MAX - size ||

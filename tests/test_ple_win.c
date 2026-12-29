@@ -6,6 +6,7 @@
 #include "llm/expert_cache.h"
 #include "llm/lamq.h"
 #include "llm/ple_win.h"
+#include "llm/quant.h"
 
 #include <windows.h>
 #include <string.h>
@@ -56,6 +57,12 @@ int main(void)
                           .tensors = t};
     int bad = 0;
     unsetenv("JANAS_PLE_SPARSE");
+    t[1].type = JANAS_IQ4_NL;
+    bad += check(&j, FIRST, LAST, 1);
+    j.h.arch[0] = 'x';
+    bad += check(&j, FIRST, LAST, 0);
+    j.h.arch[0] = 'q';
+    t[1].type = JANAS_LAMQ_PLE;
     bad += check(&j, FIRST, LAST, 1);
     setenv("JANAS_PLE_SPARSE", "0", 1);
     bad += check(&j, FIRST, LAST, 0);

@@ -100,6 +100,41 @@ static void test_products(int up_type)
     }
 }
 
+/* Compare every alignment supported by both converters within a 32-byte
+   vector. Verify all bytes, including scales, padding and untouched gaps. */
+static void test_packed_bytes(void)
+{
+    struct janas_jns_layer ly =
+        make_layer(JANAS_IQ2_XXS, JANAS_IQ2_XS, JANAS_IQ2_S);
+    struct janas_iq_view view;
+    _Alignas(64) uint8_t raw[SLOT_BYTES + 32], dst[JANAS_JNS_ALIGN + 32];
+    _Alignas(64) uint8_t ref[sizeof(dst)];
+    uint8_t before[sizeof(raw)];
+    uint32_t state = UINT32_C(1317167);
+
+    CHECK(janas_iq_view_plan(&ly, &view) && view.bytes == JANAS_JNS_ALIGN);
+    for (unsigned trial = 0; trial < 256; trial++) {
+        unsigned src_shift = 2 * (trial % 16), dst_shift = 2 * (trial / 16);
+        for (size_t i = 0; i < sizeof(raw); i++) {
+            state = state * UINT32_C(1664525) + UINT32_C(1013904223);
+            raw[i] = (uint8_t)(state >> 24);
+        }
+        memcpy(before, raw, sizeof(raw));
+        memset(ref, 0x9b, sizeof(ref));
+        memset(dst, 0x9b, sizeof(dst));
+        for (int p = 0; p < 3; p++) {
+            const struct janas_jns_matrix *src = &ly.m[p];
+            uint8_t *base = ref + dst_shift + view.mx[p].offset;
+            janas_iq2_to_iq2t((int)src->type, raw + src_shift + src->offset,
+                              (struct janas_block_iq2t *)base, ROWS * BLOCKS);
+        }
+        CHECK(janas_iq_view_pack(&ly, &view, raw + src_shift, dst + dst_shift,
+                                 (size_t)view.bytes) == 0);
+        CHECK(!memcmp(before, raw, sizeof(raw)));
+        CHECK(!memcmp(ref, dst, sizeof(dst)));
+    }
+}
+
 static void test_page_rounding(void)
 {
     struct janas_jns_layer ly =
@@ -207,6 +242,7 @@ int main(void)
 {
     test_products(JANAS_IQ2_XS);
     test_products(JANAS_IQ3_S);
+    test_packed_bytes();
     test_page_rounding();
     test_invalid_plan();
     test_invalid_pack();

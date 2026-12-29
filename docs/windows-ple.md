@@ -2,6 +2,8 @@
 
 This is an independent fork of [Janas](https://github.com/prabanta-dev/janas) based on [3c57dc6](https://github.com/prabanta-dev/janas/commit/3c57dc6deab8d269b1b7451983a34f2bdbc0a449). Build from source to exercise these changes. The upstream release binaries linked from the main README have their own version history. No weights are distributed here.
 
+For the separate estimate-only tool, optional load guard and expert I/O settings see [Windows CPU memory and GGUF reading](windows-cpu.md).
+
 ## Disk-backed n-gram embeddings
 
 Qwen4-HC uses a large table called `per_layer_token_embd.weight`. When that table stays in the file, the loader needs its address range but reads individual rows from disk. The previous Windows allocation still requested private commit for the entire resident region. A small working set can coexist with a large commit charge.
@@ -36,6 +38,7 @@ For Q1_0 the first two bytes store a little-endian FP16 scale. The next 16 bytes
 
 ## Other Windows and file I/O changes
 
+* A JNS table that starts partway through a page can share the page with another tensor. Read the shared page even when PLE stays on disk. The regression fixture checks all 512 preceding floats directly. See [upstream report 110](https://github.com/prabanta-dev/janas/issues/110).
 * The two Vulkan self-check tests compile and report a skip when Vulkan support is absent. See [upstream report 109](https://github.com/prabanta-dev/janas/issues/109).
 * A direct GGUF plan whose final rounded read would cross a part's EOF falls back to the existing buffered assembly for that expert. Earlier complete reads stay eligible. See [upstream report 108](https://github.com/prabanta-dev/janas/issues/108).
 * Each Windows read queue creates one event up front. It grows to its actual high-water mark and reuses the events. If growth fails, the caller can drain and retry with existing events. With all three 256-entry queues active, the initial count falls from 768 events to 3. Peak count can still reach 768. Queue routing thresholds are unchanged.

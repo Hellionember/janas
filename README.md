@@ -1,6 +1,6 @@
 # Janas
 
-> **Independent Windows CPU fork.** See the [fork notes and local tests](docs/windows-ple.md) for lower Windows commit use, Qwen4-HC Q1_0 embedding rows and read queue changes. Build this fork from source to try them. The original project's downloads and documentation follow below.
+> **Independent Windows CPU fork.** Start with [RAM and commit preflight, exact expert slots and buffered GGUF reads](docs/windows-cpu.md). For Qwen4-HC disk tables, Q1_0 and queue changes see [PLE and local tests](docs/windows-ple.md). Build this fork from source to try them. The original project's downloads and documentation follow below.
 
 [![Platform: Linux and Windows on x86-64 and ARM64 | macOS on Apple Silicon](https://img.shields.io/badge/platform-Linux%20%26%20Windows%20x86--64%2FARM64%20%7C%20macOS%20Apple%20Silicon-lightgrey.svg)]() [![LinkedIn](https://img.shields.io/badge/LinkedIn-Maurizio%20Cammalleri-0077B5?logo=linkedin)](https://www.linkedin.com/in/maurizio-cammalleri-80a89a11/) [![Substack](https://img.shields.io/badge/Substack-Maurizio%20Cammalleri-FF6719?logo=substack)](https://cammalleri.substack.com/)
 

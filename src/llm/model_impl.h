@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-29: track the Win64 PLE allocation separately. */
 /*
  * model_impl.h - the insides of a model, for the files that make up
  * model.c's work (model.c, model_state.c). Nothing outside src/llm/model*.c
@@ -194,6 +195,9 @@ struct janas_seq {
 struct janas_llm_model {
     struct janas_jns j;
     uint8_t *resident; /* the resident region, read at load */
+#ifdef _WIN64
+    void *resident_reservation; /* VirtualAlloc base before alignment */
+#endif
     /* its bytes [res_hole[0], res_hole[1]) never read there: the
        per-layer table, read a row at a time from the file (model_ple.c,
        model_hc.c), kept out of the GPU's imports, which would pin its

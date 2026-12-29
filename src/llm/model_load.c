@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-29: reserve disk-only PLE pages on Win64. */
 /*
  * model_load.c - opening a model: its tensors layer by layer, the MTP
  * block, the buffers, and closing it (see model.h).
@@ -36,6 +37,7 @@
 #include "lamq.h"
 #include "langfix.h"
 #include "model_impl.h"
+#include "ple_win.h"
 
 static int meta_u32(struct janas_llm_model *m, const char *suffix, uint32_t *v)
 {
@@ -1161,7 +1163,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
              ge ? "turned off by JANAS_GPU=0" : "turned off (eco mode)");
     /* LookAtMyQuant's weights too: their products on the GPU
        (gpu_lamq.c), never the whole token */
-    if (ge ? atoi(ge) > 0 : o->use_gpu) {
+    int want_gpu = ge ? atoi(ge) > 0 : o->use_gpu;
+    if (want_gpu) {
         /* the reason is kept: a tester with a GPU the engine does not take
            has to be able to tell a build without GPU support from a driver
            without Vulkan 1.3 */
@@ -1177,19 +1180,9 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             (m->resident = janas_gpu_alloc(m->gpu, m->j.h.resident_bytes)))
             m->resident_gpu = 1;
     }
-    /* on 2 MB boundaries: see janas_m_huge_pages */
-    if (!m->resident)
-        m->resident = janas_aligned_alloc(
-            JANAS_HUGE_PAGE, (m->j.h.resident_bytes + JANAS_HUGE_PAGE - 1) /
-                                 JANAS_HUGE_PAGE * JANAS_HUGE_PAGE);
-    if (!m->resident) {
-        snprintf(err, err_len, "out of memory for the resident region");
-        goto fail;
-    }
-    /* all of it but the per-layer embeddings' table, read a row at a time
-       where it is (model_ple.c, model_hc.c): its pages, never touched, take
-       no memory - unless the machine holds it (ple_ram, JANAS_PLE_RAM):
-       then it is read with the rest, and its rows come from memory */
+    /* The per-layer table can stay on disk (model_ple.c, model_hc.c).
+       Decide before allocating: on Windows an untouched malloc page
+       costs commit even when it never enters the working set. */
     const char *pre = getenv("JANAS_PLE_RAM");
     m->ple_ram = m->ple_tok && (pre ? atoi(pre) > 0 : o->ple_ram);
     uint64_t skip_a = m->j.h.resident_bytes, skip_b = skip_a;
@@ -1201,6 +1194,26 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         if (skip_b < skip_a)
             skip_b = skip_a;
         m->res_hole[0] = skip_a, m->res_hole[1] = skip_b;
+    }
+#ifdef _WIN64
+    /* The NPU is opened later. Require it to be explicitly off. A
+       requested GPU may still have failed to open: stay conservative. */
+    const char *ne = getenv("JANAS_NPU");
+    if (!want_gpu && !m->resident && !m->gpu && !m->ple_ram && m->a->hc &&
+        m->ngl && m->j.fd >= 0 && m->ng_tab && m->ng_tab == m->ple_tok &&
+        (o->no_npu || (ne && atoi(ne) <= 0)))
+        m->resident = janas_ple_reserve(&m->j, m->ple_tok, skip_a, skip_b,
+                                        &m->resident_reservation);
+#endif
+    /* on 2 MB boundaries: see janas_m_huge_pages */
+    if (!m->resident &&
+        m->j.h.resident_bytes <= SIZE_MAX - (JANAS_HUGE_PAGE - 1))
+        m->resident = janas_aligned_alloc(
+            JANAS_HUGE_PAGE, (m->j.h.resident_bytes + JANAS_HUGE_PAGE - 1) /
+                                 JANAS_HUGE_PAGE * JANAS_HUGE_PAGE);
+    if (!m->resident) {
+        snprintf(err, err_len, "out of memory for the resident region");
+        goto fail;
     }
     for (uint64_t done = 0; done < m->j.h.resident_bytes;) {
         if (done == skip_a && skip_b > skip_a && !m->ple_ram) {
@@ -1992,6 +2005,10 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         snprintf(m->npu_why, sizeof m->npu_why,
                  "left off: the expert cache needs the memory its copies "
                  "would take (--prompt-on npu asks for it)");
+#ifdef _WIN64
+    else if (m->resident_reservation)
+        snprintf(m->npu_why, sizeof m->npu_why, "turned off by JANAS_NPU=0");
+#endif
     else
         janas_m_npu_open(m);
     /* the logits' language correction, when a file is given (issue #88) */
@@ -2081,8 +2098,14 @@ void janas_llm_model_free(struct janas_llm_model *m)
     if (m->own_compute)
         janas_pool_destroy(m->compute);
     janas_pool_destroy(m->io);
-    if (!m->resident_gpu)
-        janas_aligned_free(m->resident);
+    if (!m->resident_gpu) {
+#ifdef _WIN64
+        if (m->resident_reservation)
+            janas_ple_release(m->resident_reservation);
+        else
+#endif
+            janas_aligned_free(m->resident);
+    }
     janas_m_hc_free(m);
     janas_m_nh_free(m);
     janas_m_ds4_free(m);

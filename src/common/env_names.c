@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-29: recognize the Win64 PLE override. */
 /*
  * env_names.c - the variables of the environment Janas reads (see
  * env_names.h).
@@ -165,6 +166,7 @@ const char *const JANAS_ENV_NAMES[] = {"JANAS_ALPHAVANTAGE_KEY",
                                        "JANAS_PARENT_PID",
                                        "JANAS_PHOTON_URL",
                                        "JANAS_PLE_RAM",
+                                       "JANAS_PLE_SPARSE",
                                        "JANAS_POOLTRACE",
                                        "JANAS_PREFETCH",
                                        "JANAS_PREFETCH_PREFILL",

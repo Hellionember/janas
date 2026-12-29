@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
-   Copyright (C) 2026 Maurizio Cammalleri */
+   Copyright (C) 2026 Maurizio Cammalleri
+   Modified 2026-12-29 */
 /*
  * jns_gguf.c - a GGUF read as a JNS (see jns_gguf.h). The plan - which
  * tensors are experts' matrices, which resident, how each is rewritten - is
@@ -1293,9 +1294,23 @@ int janas_gg_slot_reads(const struct janas_gg *g, uint32_t l, uint32_t e,
         const struct gm *s = &g->mats[l][p];
         if (!s->t || s->at >= bytes)
             continue;
-        uint64_t src = s->t->base + s->t->t->offset + e * s->per + s->off;
+        /* A valid matrix can end on the last partial page of a part.
+           The cache requires complete reads. Assemble just this slot
+           through janas_gg_read if the rounded read would cross EOF. */
+        int part = s->t->part;
+        uint64_t src, off;
+        if (part < 0 || part >= g->n_parts ||
+            __builtin_mul_overflow((uint64_t)e, s->per, &src) ||
+            __builtin_add_overflow(src, s->t->base, &src) ||
+            __builtin_add_overflow(src, s->t->t->offset, &src) ||
+            __builtin_add_overflow(src, s->off, &src) ||
+            __builtin_sub_overflow(src, s->d, &off))
+            return 0;
+        uint64_t file_bytes = g->parts[part].g.file_bytes;
+        if (off > file_bytes || s->len > file_bytes - off)
+            return 0;
         rd[n++] = (struct janas_gg_rd){
-            .part = s->t->part, .off = src - s->d, .len = s->len, .at = s->at};
+            .part = part, .off = off, .len = s->len, .at = s->at};
     }
     return n;
 }

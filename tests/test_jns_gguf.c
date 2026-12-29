@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
-   Copyright (C) 2026 Maurizio Cammalleri */
+   Copyright (C) 2026 Maurizio Cammalleri
+   Modified 2026-12-29 */
 /*
  * test_jns_gguf.c - a GGUF read as a JNS (src/llm/jns_gguf.c).
  *
@@ -289,9 +290,13 @@ int main(void)
     kv_u32(&h, "qwen3moe.expert_count", NE);
     kv_u32(&h, "qwen3moe.expert_used_count", 2);
     uint64_t at = 0;
-    for (int i = 0; i < nt; i++) {
+    /* Put the down tensor last in the physical file, with an unaligned EOF. */
+    for (int k = 0; k < nt; k++) {
+        int i = k == 6 ? 7 : k == 7 ? 6 : k;
         t[i].off = at;
         at = (at + t[i].bytes + 31) / 32 * 32;
+    }
+    for (int i = 0; i < nt; i++) {
         put_str(&h, t[i].name);
         put(&h, &t[i].n_dims, 4);
         put(&h, t[i].dims, 8 * t[i].n_dims);
@@ -299,6 +304,8 @@ int main(void)
         put(&h, &t[i].off, 8);
     }
     uint64_t data_start = (h.n + 31) / 32 * 32;
+    CHECK((data_start + t[6].off + t[6].bytes) % 4096 != 0,
+          "fixture EOF must not be page aligned");
     FILE *f = fopen(path, "wb");
     CHECK(f != NULL, "cannot write %s", path);
     if (!f)
@@ -312,7 +319,20 @@ int main(void)
     }
     fclose(f);
 
-    for (int layout = 0; layout < 2; layout++) {
+    /* Repeat the direct plan after extending just the final page. */
+    for (int pass = 0; pass < 3; pass++) {
+        int layout = pass ? JANAS_GG_DIRECT : JANAS_GG_WRITE;
+        if (pass == 2) {
+            uint64_t end = data_start + t[6].off + t[6].bytes;
+            FILE *pad = fopen(path, "ab");
+            CHECK(pad != NULL, "open fixture for padding");
+            if (!pad)
+                break;
+            for (; end % JANAS_JNS_ALIGN; end++)
+                fputc(0, pad);
+            CHECK(!ferror(pad), "pad fixture");
+            fclose(pad);
+        }
         struct janas_gg *g;
         char err[256];
         if (janas_gg_open(path, layout, 0, &g, err, sizeof err, NULL) != 0) {
@@ -366,6 +386,9 @@ int main(void)
                 }
                 /* the direct reads, as the cache does them */
                 int n = janas_gg_slot_reads(g, l, e, sb, rd);
+                if (layout == JANAS_GG_DIRECT && l == 1)
+                    CHECK(n == (pass == 1 && e == NE - 1 ? 0 : 3),
+                          "pass %d expert %u: %d direct reads", pass, e, n);
                 if (n) {
                     free(dir);
                     dir = calloc(1, sb);
@@ -375,11 +398,11 @@ int main(void)
                                   rd[i].at % 4096 == 0 &&
                                   rd[i].at + rd[i].len <= sb,
                               "a direct read not on pages");
-                        /* the file ends before the last page: what is
-                           past it reads short, as O_DIRECT's does */
+                        /* Each planned physical read must fit in the file. */
                         ssize_t r = pread(fd, dir + rd[i].at, rd[i].len,
                                           (off_t)rd[i].off);
-                        CHECK(r > 0, "direct read");
+                        CHECK(r == (ssize_t)rd[i].len,
+                              "direct read must be complete");
                     }
                     close(fd);
                     for (int p = 0; p < 3; p++) {

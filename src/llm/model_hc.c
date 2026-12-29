@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-29: Q1_0 rows for the Qwen4-HC n-gram table. */
 /*
  * model_hc.c - Qwen3.8-Flash-Next (qwen4exp): the residual in several
  * streams (hyper-connections) and the n-gram embeddings.
@@ -45,8 +46,16 @@
 #include "bf16.h"
 #include "lamq.h"
 #include "model_impl.h"
+#include "ple_q1.h"
 
 /* ------------------------------------------------------------------ load */
+
+static size_t ng_row_bytes(uint32_t type, uint32_t width)
+{
+    if (type == JANAS_PLE_Q1_TYPE)
+        return width == JANAS_PLE_Q1_WIDTH ? JANAS_PLE_Q1_BYTES : 0;
+    return janas_qtype_row_bytes((int)type, width);
+}
 
 static int meta_u32(struct janas_llm_model *m, const char *suffix, uint32_t *v)
 {
@@ -200,7 +209,7 @@ int janas_m_hc_load(struct janas_llm_model *m, char *err, size_t err_len)
         uint64_t off, size;
         if (meta_at(m, "ple.head_offsets", h, &off, NULL) ||
             meta_at(m, "ple.head_vocab_sizes", h, &size, NULL) || size == 0 ||
-            off + size > INT32_MAX) {
+            off > INT32_MAX || size > (uint64_t)INT32_MAX - off) {
             snprintf(err, err_len, "n-gram embeddings: head ranges");
             return -1;
         }
@@ -223,10 +232,9 @@ int janas_m_hc_load(struct janas_llm_model *m, char *err, size_t err_len)
         m->ple_tok = t; /* its rows read where they are */
         return 0;
     }
-    if (!t || t->dims[0] != m->ng_dim || t->dims[1] < rows ||
-        janas_qtype_row_bytes((int)t->type, m->ng_dim) == 0 ||
-        janas_qtype_row_bytes((int)t->type, m->ng_dim) * t->dims[1] !=
-            t->bytes) {
+    size_t rb = t ? ng_row_bytes(t->type, m->ng_dim) : 0;
+    if (!t || t->dims[0] != m->ng_dim || t->dims[1] < rows || !rb ||
+        t->bytes % rb || t->bytes / rb != t->dims[1]) {
         snprintf(err, err_len,
                  "tensor per_layer_token_embd.weight missing or "
                  "unexpected");
@@ -342,9 +350,8 @@ int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
     if (m->ng_layer < m->n_layer) {
         size_t dm = m->d_model, hist = (size_t)(m->ng_kernel - 1) * m->ng_len;
         m->ng_cap = (uint32_t)(B + hist + m->ng_len);
-        size_t rb =
-            m->ngl ? 2 * m->ng_dim + 64
-                   : janas_qtype_row_bytes((int)m->ng_tab->type, m->ng_dim);
+        size_t rb = m->ngl ? 2 * m->ng_dim + 64
+                           : ng_row_bytes(m->ng_tab->type, m->ng_dim);
         /* the model's own sequence's rings (model_seq.c makes the
            others') */
         if (janas_m_hc_seq_alloc(m, &m->seq0) != 0) {
@@ -739,20 +746,24 @@ static int ng_embed(struct janas_llm_model *m, const struct janas_seq *sq,
                 return -1;
         return 0;
     }
-    size_t rb = janas_qtype_row_bytes((int)m->ng_tab->type, m->ng_dim);
+    uint32_t type = m->ng_tab->type;
+    size_t rb = ng_row_bytes(type, m->ng_dim);
     for (uint32_t h = 0; h < heads; h++) {
+        uint64_t offset = (uint64_t)row[h] * rb;
+        const uint8_t *raw;
         if (m->ple_ram) { /* the table in memory (janas_llm_options) */
-            janas_dequantize((int)m->ng_tab->type,
-                             (const uint8_t *)data(m, m->ng_tab) +
-                                 (uint64_t)row[h] * rb,
-                             e + (size_t)h * m->ng_dim, m->ng_dim);
-            continue;
+            raw = (const uint8_t *)data(m, m->ng_tab) + offset;
+        } else {
+            if (janas_jns_pread(&m->j, m->ng_raw, rb,
+                                m->ng_tab->offset + offset) != 0)
+                return -1;
+            raw = m->ng_raw;
         }
-        if (janas_jns_pread(&m->j, m->ng_raw, rb,
-                            m->ng_tab->offset + (uint64_t)row[h] * rb) != 0)
-            return -1;
-        janas_dequantize((int)m->ng_tab->type, m->ng_raw,
-                         e + (size_t)h * m->ng_dim, m->ng_dim);
+        float *dst = e + (size_t)h * m->ng_dim;
+        if (type == JANAS_PLE_Q1_TYPE)
+            janas_ple_q1_decode(raw, dst);
+        else
+            janas_dequantize((int)type, raw, dst, m->ng_dim);
     }
     return 0;
 }

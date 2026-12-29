@@ -7,6 +7,7 @@
 #include "llm/lamq.h"
 #include "llm/ple_win.h"
 #include "llm/quant.h"
+#include "llm/ple_q1.h"
 
 #include <windows.h>
 #include <string.h>
@@ -57,6 +58,8 @@ int main(void)
                           .tensors = t};
     int bad = 0;
     unsetenv("JANAS_PLE_SPARSE");
+    t[1].type = JANAS_PLE_Q1_TYPE;
+    bad += check(&j, FIRST, LAST, 1);
     t[1].type = JANAS_IQ4_NL;
     bad += check(&j, FIRST, LAST, 1);
     j.h.arch[0] = 'x';

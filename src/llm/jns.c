@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-29: Q1_0 rows for the Qwen4-HC n-gram table. */
 /*
  * jns.c - reader and validator of the Janas-LLM model file (see jns.h).
  */
 #define _GNU_SOURCE
 #include "jns.h"
 #include "jns_gguf.h"
+#include "ple_q1.h"
 #include "common/io_chunk.h"
 
 #include <errno.h>
@@ -694,6 +696,22 @@ int janas_jns_parse_aligned(const uint8_t *image, size_t bytes,
            of a vector reads no rows it does not have */
         for (uint32_t d = tn->n_dims; dims_ok && d < 4; d++)
             dims_ok = tn->dims[d] <= 1;
+        if (tn->type == JANAS_PLE_Q1_TYPE) {
+            if (dims_ok && tn->n_dims == 2 &&
+                memcmp(tn->name, JANAS_PLE_Q1_TENSOR,
+                       sizeof(JANAS_PLE_Q1_TENSOR)) == 0 &&
+                memcmp(h->arch, JANAS_PLE_Q1_ARCH, sizeof(JANAS_PLE_Q1_ARCH)) ==
+                    0 &&
+                tn->dims[0] == JANAS_PLE_Q1_WIDTH &&
+                !__builtin_mul_overflow(rows, JANAS_PLE_Q1_BYTES, &want) &&
+                want == tn->bytes &&
+                inside(tn->offset, tn->bytes, h->resident_offset,
+                       h->resident_offset + h->resident_bytes))
+                continue;
+            janas_jns_close(out);
+            return fail(err, err_len, "tensor %llu: bad Q1_0 PLE entry",
+                        (unsigned long long)t);
+        }
         /* LookAtMyQuant's blobs (lamq.h) carry their own sizes, checked
            where they are read */
         if (tn->type >= JANAS_JNS_LAMQ && tn->type <= JANAS_JNS_LAMQ + 2 &&

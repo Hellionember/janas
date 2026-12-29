@@ -38,6 +38,7 @@
 #include "langfix.h"
 #include "model_impl.h"
 #include "ple_win.h"
+#include "ple_q1.h"
 
 static int meta_u32(struct janas_llm_model *m, const char *suffix, uint32_t *v)
 {
@@ -1202,7 +1203,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     if (!want_gpu && !m->resident && !m->gpu && !m->ple_ram && m->a->hc &&
         m->ng_tab && m->ng_tab == m->ple_tok &&
         ((m->ngl && m->j.fd >= 0 && m->ng_tab->type == JANAS_LAMQ_PLE) ||
-         (!m->ngl && m->ng_tab->type == JANAS_IQ4_NL)) &&
+         (!m->ngl && (m->ng_tab->type == JANAS_IQ4_NL ||
+                      m->ng_tab->type == JANAS_PLE_Q1_TYPE))) &&
         (o->no_npu || (ne && atoi(ne) <= 0)))
         m->resident = janas_ple_reserve(&m->j, m->ple_tok, skip_a, skip_b,
                                         &m->resident_reservation);

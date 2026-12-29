@@ -36,6 +36,7 @@
 #include "common/io_chunk.h"
 #include "llm/arch.h"
 #include "llm/gguf.h"
+#include "llm/ple_q1.h"
 #include "llm/quant.h"
 
 #define ALIGN JANAS_JNS_ALIGN
@@ -710,6 +711,19 @@ int janas_gg_open(const char *path, int layout, int options,
     if (janas_gguf_string(g0, "general.architecture", &arch_s) != 0) {
         failf(err, err_len, "general.architecture missing");
         goto fail;
+    }
+    /* A Q1_0 table in another part may have no local architecture.
+       Check all declarations, including duplicates and embedded NULs,
+       before the first part's string becomes a C string. */
+    for (size_t i = 0; i < g->n_tensors; i++) {
+        if (g->tensors[i].t->type != JANAS_PLE_Q1_TYPE)
+            continue;
+        for (int p = 0; p < g->n_parts; p++)
+            if (!janas_ple_q1_arch_ok(&g->parts[p].g)) {
+                failf(err, err_len, "Q1_0 PLE requires qwen4exp");
+                goto fail;
+            }
+        break;
     }
     if (!(g->arch = malloc(arch_s.n + 1))) {
         failf(err, err_len, "out of memory");

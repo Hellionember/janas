@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-29: Q1_0 rows for the Qwen4-HC n-gram table. */
 /*
  * gguf.c - the head of a GGUF file (see gguf.h).
  *
@@ -10,6 +11,7 @@
  * Strings are a u64 length and the bytes; everything little-endian.
  */
 #include "llm/gguf.h"
+#include "ple_q1.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -150,6 +152,25 @@ static int fail(struct janas_gguf *g, int rc, char *err, size_t err_len,
     return rc;
 }
 
+static int key_is(const struct janas_gguf_str *k, const char *key);
+
+int janas_ple_q1_arch_ok(const struct janas_gguf *g)
+{
+    /* A split part can omit the architecture. The first one must have it. */
+    for (uint64_t i = 0; i < g->n_kv; i++) {
+        const struct janas_gguf_kv *kv = &g->kv[i];
+        if (!key_is(&kv->key, "general.architecture"))
+            continue;
+        if (kv->type != 8)
+            return 0;
+        struct janas_gguf_str arch = {.p = kv->val + 8};
+        memcpy(&arch.n, kv->val, 8);
+        if (!key_is(&arch, JANAS_PLE_Q1_ARCH))
+            return 0;
+    }
+    return 1;
+}
+
 int janas_gguf_parse(uint8_t *head, size_t n, uint64_t file_bytes,
                      struct janas_gguf *g, char *err, size_t err_len)
 {
@@ -184,6 +205,7 @@ int janas_gguf_parse(uint8_t *head, size_t n, uint64_t file_bytes,
             goto bad;
     }
     g->kv_end = c.at;
+    int has_ple_q1 = 0;
     for (uint64_t i = 0; i < g->n_tensors; i++) {
         struct janas_gguf_tensor *t = &g->t[i];
         if (str(&c, &t->name) || u32(&c, &t->n_dims))
@@ -203,6 +225,15 @@ int janas_gguf_parse(uint8_t *head, size_t n, uint64_t file_bytes,
                             "a tensor with an empty dimension");
         if (u32(&c, &t->type) || u64(&c, &t->offset))
             goto bad;
+        if (t->type == JANAS_PLE_Q1_TYPE) {
+            if (!key_is(&t->name, JANAS_PLE_Q1_TENSOR) || t->n_dims != 2 ||
+                t->dims[0] != JANAS_PLE_Q1_WIDTH ||
+                __builtin_mul_overflow(t->dims[1], JANAS_PLE_Q1_BYTES,
+                                       &t->bytes))
+                return fail(g, -1, err, err_len, "a bad Q1_0 PLE tensor");
+            has_ple_q1 = 1;
+            continue;
+        }
         uint64_t blck, size, count = 1, bytes;
         if (!janas_gguf_type(t->type, &blck, &size))
             return fail(g, -1, err, err_len,
@@ -217,6 +248,8 @@ int janas_gguf_parse(uint8_t *head, size_t n, uint64_t file_bytes,
                         "a tensor's rows are not whole blocks");
         t->bytes = bytes;
     }
+    if (has_ple_q1 && !janas_ple_q1_arch_ok(g))
+        return fail(g, -1, err, err_len, "Q1_0 PLE requires qwen4exp");
     /* the data, aligned; every tensor inside the file */
     uint64_t align = 32;
     if (janas_gguf_uint(g, "general.alignment", &align) == 0 &&

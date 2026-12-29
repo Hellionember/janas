@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-29: allocate events as the queue grows. */
 /*
  * uring_win.c - uring.h on Windows, with overlapped reads: a read starts
  * as soon as it is queued (ReadFile on a handle opened for overlapped and
@@ -58,12 +59,12 @@ struct janas_uring *janas_uring_create(unsigned entries)
         free(u);
         return NULL;
     }
-    for (unsigned i = 0; i < entries; i++) {
-        u->events[i] = CreateEventA(NULL, TRUE, FALSE, NULL);
-        if (!u->events[i]) {
-            janas_uring_destroy(u);
-            return NULL;
-        }
+    /* Keep one request usable even if no more events can be made later.
+       Failure here still lets the caller choose its synchronous path. */
+    u->events[0] = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!u->events[0]) {
+        janas_uring_destroy(u);
+        return NULL;
     }
     return u;
 }
@@ -96,6 +97,13 @@ int janas_uring_read(struct janas_uring *u, int fd, void *dst, uint64_t bytes,
         (struct request){.h = h, .dst = dst, .offset = offset, .bytes = bytes};
     if (bytes == 0)
         return 0;
+    /* A failed grow is a full queue: the caller can drain and retry
+       on the existing events. Never count a request we did not start. */
+    if (!u->events[i]) {
+        u->events[i] = CreateEventA(NULL, TRUE, FALSE, NULL);
+        if (!u->events[i])
+            return -1;
+    }
     if (start(u, i) != 0)
         return -1;
     u->n++;

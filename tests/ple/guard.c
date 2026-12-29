@@ -86,9 +86,17 @@ int main(int argc, char **argv)
     uint64_t lim = r.required + r.reserve;
     snapshot.ram = snapshot.commit = lim;
     _putenv_s("JANAS_COMMIT_GUARD", "0");
+    _putenv_s("JANAS_EXPERT_DYNAMIC", "1");
+    check(argv[1], &p, "JANAS_COMMIT_GUARD");
+    CHECK(!samples && !attempts);
+    _putenv_s("JANAS_EXPERT_DYNAMIC", "0");
     check(argv[1], &p, NULL);
     CHECK(!samples);
     _putenv_s("JANAS_COMMIT_GUARD", "1");
+    _putenv_s("JANAS_EXPERT_DYNAMIC", "auto");
+    check(argv[1], &p, "JANAS_EXPERT_DYNAMIC");
+    CHECK(!samples && !attempts);
+    _putenv_s("JANAS_EXPERT_DYNAMIC", "");
     /* An explicit KV choice must survive the transition from preflight
        to the API. Reject a conflict before sampling or reserving. */
     _putenv_s("JANAS_KV", "8");

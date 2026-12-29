@@ -5,6 +5,7 @@
  * (see expert_cache.h): at once, or on a thread of its own while the caller
  * is idle. Each size class takes the experts it has slots for, the most
  * used first, and the filling never evicts anything.
+ * Modified 2026-12-29: page-backed caches load only on demand.
  */
 #define _GNU_SOURCE
 #include "expert_cache_impl.h"
@@ -142,6 +143,10 @@ static size_t within_classes(const struct janas_expert_cache *c,
 int janas_expert_cache_warm_background(struct janas_expert_cache *c,
                                        const uint32_t *counts)
 {
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages)
+        return -1;
+#endif
     size_t n_keys = (size_t)c->n_layer * c->j->h.n_expert;
     if (c->has_warmer)
         return -1;
@@ -194,6 +199,10 @@ int janas_expert_cache_warm_background(struct janas_expert_cache *c,
 void janas_expert_cache_on_warm(struct janas_expert_cache *c,
                                 janas_expert_cache_warm_fn fn, void *ctx)
 {
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages)
+        return;
+#endif
     c->on_warm = fn;
     c->on_warm_ctx = ctx;
 }
@@ -223,6 +232,10 @@ void janas_expert_cache_warm_progress(const struct janas_expert_cache *c,
 int janas_expert_cache_warm(struct janas_expert_cache *c,
                             const uint32_t *counts)
 {
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages)
+        return -1;
+#endif
     size_t n_keys = (size_t)c->n_layer * c->j->h.n_expert;
     uint32_t *order = malloc(n_keys * sizeof(uint32_t));
     if (!order)

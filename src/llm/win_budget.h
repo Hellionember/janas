@@ -14,7 +14,7 @@ struct janas_budget_memory {
 struct janas_budget_request {
     uint64_t reserve, cache; /* zero means automatic */
     uint32_t ctx, min_block;
-    int kv_mode, full;
+    int kv_mode, full, dynamic;
 };
 struct janas_budget_model {
     uint64_t resident, table, skip; /* skip is the eligible PLE page span */
@@ -27,6 +27,9 @@ struct janas_budget_result {
     uint64_t ram_short, commit_short;
     int grouped, sparse, fits;
 };
+/* Read once, before model I/O. Both the API and the estimate carry these
+   options through to the same budget calculation. */
+const char *janas_budget_experts(int guarded, struct janas_budget_request *q);
 const char *janas_budget_profile(int eco, int kv_mode);
 /* A snapshot is an estimate, never a promise of future availability. */
 int janas_budget_memory(struct janas_budget_memory *mem);

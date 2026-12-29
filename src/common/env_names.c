@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
-/* Modified 2026-12-29: recognize the Win64 PLE override. */
+/* Modified 2026-12-29: recognize Windows CPU and expert cache options. */
 /*
  * env_names.c - the variables of the environment Janas reads (see
  * env_names.h).
@@ -48,6 +48,7 @@ const char *const JANAS_ENV_NAMES[] = {"JANAS_ALPHAVANTAGE_KEY",
                                        "JANAS_EAGLE_LAYERS",
                                        "JANAS_EXPERT_BITS",
                                        "JANAS_EXPERT_CLASSES",
+                                       "JANAS_EXPERT_DYNAMIC",
                                        "JANAS_EXPERTS",
                                        "JANAS_EXPERT_IO",
                                        "JANAS_MISS_SKIP",

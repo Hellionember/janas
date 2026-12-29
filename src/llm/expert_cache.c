@@ -3,6 +3,7 @@
 /*
  * expert_cache.c - RAM cache of routed experts over a JNS file (see
  * expert_cache.h).
+ * Modified 2026-12-29: Windows expert page cache.
  */
 #define _GNU_SOURCE
 #include "expert_cache.h"
@@ -219,7 +220,105 @@ void janas_ec_drop_slot(struct janas_expert_cache *c, int32_t s)
     c->key[s] = NONE;
     c->filled--;
     c->cls[slot_class(c, s)].filled--;
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages) {
+        unlink_slot(c, s);
+        /* On a decommit failure the prefix remains charged, and the free
+           slot can reuse it. Its failed data is already unmapped. */
+        janas_ec_pages_resize(c->pages, slot_addr(c, s), s, 0);
+        c->next[s] = c->pages->free_head;
+        c->pages->free_head = s;
+    }
+#endif
 }
+
+#if defined(_WIN64) && defined(__x86_64__)
+/* The page cache has one LRU of occupied slots and a separate free list.
+   Both replacement and budget recovery skip the current request's slots. */
+static int32_t page_victim(const struct janas_expert_cache *c, int32_t from,
+                           int32_t keep)
+{
+    for (int32_t s = from; s != NONE; s = c->prev[s])
+        if (s != keep && c->stamp[s] != c->request)
+            return s;
+    return NONE;
+}
+
+static int page_room(struct janas_expert_cache *c, uint64_t extra, int32_t keep)
+{
+    struct janas_ec_pages *p = c->pages;
+    uint64_t room = p->limit - p->raw - p->hot;
+    if (extra <= room)
+        return 0;
+
+    /* Avoid evictions for a request that cannot fit even after reclaim. */
+    for (int32_t s = page_victim(c, c->cls[0].tail, keep);
+         s != NONE && room < extra; s = page_victim(c, c->prev[s], keep))
+        room += p->slot_bytes[s];
+    if (room < extra)
+        return -1;
+
+    while (extra > p->limit - p->raw - p->hot) {
+        int32_t s = page_victim(c, c->cls[0].tail, keep);
+        if (s == NONE)
+            return -1;
+        janas_ec_drop_slot(c, s);
+    }
+    return 0;
+}
+
+int janas_ec_pages_room(struct janas_expert_cache *c, uint64_t extra)
+{
+    const struct janas_ec_pages *p = c->pages;
+    if (!p || c->outstanding)
+        return -1;
+    if (janas_ec_holds_all(c) && extra > p->limit - p->raw - p->hot)
+        return -1;
+    return page_room(c, extra, NONE);
+}
+
+uint64_t janas_ec_pages_need(const struct janas_expert_cache *c, uint32_t layer,
+                             const uint32_t *ids, size_t n)
+{
+    const size_t base = (size_t)layer * c->j->h.n_expert;
+    size_t missed = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (c->where[base + ids[i]] != NONE)
+            continue;
+        size_t k = 0;
+        while (k < i && ids[k] != ids[i])
+            k++;
+        if (k == i)
+            missed++;
+    }
+    return missed * c->pages->layer_bytes[layer];
+}
+
+static int32_t page_slot(struct janas_expert_cache *c, uint32_t layer)
+{
+    struct janas_ec_pages *p = c->pages;
+    uint64_t charge = p->layer_bytes[layer];
+    int32_t s = p->free_head;
+    /* If a free slot would require eviction, reuse the cold slot's pages
+       directly instead. Growing or shrinking only changes its tail. */
+    if (s == NONE || charge > p->slot_bytes[s] + (p->limit - p->raw - p->hot)) {
+        int32_t cold = page_victim(c, c->cls[0].tail, NONE);
+        if (cold != NONE)
+            s = cold;
+    }
+    if (s == NONE)
+        return NONE;
+    uint64_t old = p->slot_bytes[s];
+    if ((charge > old && page_room(c, charge - old, s) != 0) ||
+        janas_ec_pages_resize(p, slot_addr(c, s), s, charge) != 0)
+        return NONE;
+    if (c->key[s] == NONE) {
+        p->free_head = c->next[s];
+        push_front(c, s);
+    }
+    return s;
+}
+#endif
 
 /* A GGUF's part opened for its experts' pages: O_DIRECT where asked and
    the filesystem takes it, else buffered.
@@ -432,7 +531,13 @@ int janas_ec_run_jobs(struct janas_expert_cache *c)
 int32_t janas_ec_load(struct janas_expert_cache *c, uint32_t layer, uint32_t e)
 {
     int64_t k = (int64_t)layer * c->j->h.n_expert + e;
-    int32_t s = victim(c, janas_ec_key_class(c, k));
+    int32_t s;
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages)
+        s = page_slot(c, layer);
+    else
+#endif
+        s = victim(c, janas_ec_key_class(c, k));
     if (s == NONE)
         return NONE;
     take_slot(c, s, k);
@@ -444,6 +549,22 @@ int32_t janas_ec_load(struct janas_expert_cache *c, uint32_t layer, uint32_t e)
            plan lays them out so, else the slot made through it */
         struct janas_gg_rd rd[3];
         int n = janas_gg_slot_reads(c->j->gg, layer, e, bytes, rd);
+#if defined(_WIN64) && defined(__x86_64__)
+        if (c->pages) {
+            /* The uncommitted suffix is inaccessible. Check the entire
+               descriptor list before adding any destination to this batch. */
+            uint64_t cap = c->pages->slot_bytes[s];
+            int bad = !bytes || bytes > cap;
+            for (int i = 0; i < n; i++)
+                if (rd[i].at > cap || rd[i].len > cap - rd[i].at ||
+                    rd[i].part < 0 || rd[i].part >= c->n_gfd)
+                    bad = 1;
+            if (bad) {
+                janas_ec_drop_slot(c, s);
+                return NONE;
+            }
+        }
+#endif
         for (int i = 0; i < n; i++)
             c->jobs[c->n_jobs++] =
                 (struct janas_ec_read){.offset = rd[i].off,
@@ -512,18 +633,25 @@ static uint64_t arena_used(const struct janas_expert_cache *c)
  * in arena (someone else's, not freed here), or in an arena of its own of
  * used bytes and the guard.
  */
-static struct janas_expert_cache *part_create(const struct janas_jns *j,
-                                              struct janas_ec_part *pl,
-                                              int level, struct janas_pool *io,
-                                              uint8_t *arena, uint64_t used,
-                                              char *err, size_t err_len)
+static struct janas_expert_cache *
+part_create(const struct janas_jns *j, struct janas_ec_part *pl, int level,
+            struct janas_pool *io, uint8_t *arena, uint64_t used,
+            struct janas_ec_pages *pages, char *err, size_t err_len)
 {
     uint32_t n_layer = pl->n_layer;
     size_t n_keys = (size_t)n_layer * j->h.n_expert;
     size_t n_slots = janas_ec_part_slots(pl);
     struct janas_expert_cache *c = calloc(1, sizeof(*c));
-    if (!c)
+    if (!c) {
+#if defined(_WIN64) && defined(__x86_64__)
+        janas_ec_pages_free(pages, NULL);
+#endif
+        snprintf(err, err_len, "cannot allocate expert cache");
         return NULL;
+    }
+#if defined(_WIN64) && defined(__x86_64__)
+    c->pages = pages;
+#endif
     c->j = j;
     c->level = level;
     c->first = pl->first;
@@ -571,7 +699,7 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
         for (int i = 0; i < c->n_gfd; i++)
             c->gfd[i] = gg_open(janas_gg_part_path(j->gg, i), direct);
         c->fd = c->n_gfd ? gg_open(janas_gg_part_path(j->gg, 0), direct) : -1;
-        for (int i = 0; i < c->n_gfd; i++)
+        for (int i = 0; c->fd >= 0 && i < c->n_gfd; i++)
             if (c->gfd[i] < 0) {
                 close(c->fd);
                 c->fd = -1;
@@ -592,18 +720,27 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
     }
     /* on 2 MB boundaries, for a GPU that imports it (model_load.c
        janas_m_huge_pages) */
-    size_t arena_bytes = (used + JANAS_ARENA_GUARD + JANAS_HUGE_PAGE - 1) /
-                         JANAS_HUGE_PAGE * JANAS_HUGE_PAGE;
-    c->arena_foreign = arena != NULL;
-    c->arena =
-        arena ? arena : janas_aligned_alloc(JANAS_HUGE_PAGE, arena_bytes);
+    size_t arena_bytes = 0;
+#if defined(_WIN64) && defined(__x86_64__)
+    if (pages)
+        c->arena = janas_ec_pages_reserve(used);
+    else
+#endif
+    {
+        arena_bytes = (used + JANAS_ARENA_GUARD + JANAS_HUGE_PAGE - 1) /
+                      JANAS_HUGE_PAGE * JANAS_HUGE_PAGE;
+        c->arena_foreign = arena != NULL;
+        c->arena =
+            arena ? arena : janas_aligned_alloc(JANAS_HUGE_PAGE, arena_bytes);
+    }
     c->where = malloc(n_keys * sizeof(int32_t));
     c->key = malloc(n_slots * sizeof(int64_t));
     c->prev = malloc(n_slots * sizeof(int32_t));
     c->next = malloc(n_slots * sizeof(int32_t));
     c->stamp = calloc(n_slots, sizeof(uint64_t));
     /* a GGUF's expert in up to three reads */
-    c->jobs = malloc(3 * n_slots * sizeof(struct janas_ec_read));
+    size_t job_slots = pages && n_slots > URING_QUEUE ? URING_QUEUE : n_slots;
+    c->jobs = malloc(3 * job_slots * sizeof(struct janas_ec_read));
     c->req_new = malloc(256 * sizeof(*c->req_new)); /* a request's most */
     /* the MTP file's block may come as a layer after the model's: one list
        more than there are layers costs nothing */
@@ -642,7 +779,7 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
      * gives huge pages where they are free. JANAS_ARENA_HUGE=1 asks for
      * them again.
      */
-    if (!arena && getenv("JANAS_ARENA_HUGE") &&
+    if (!pages && !arena && getenv("JANAS_ARENA_HUGE") &&
         atoi(getenv("JANAS_ARENA_HUGE")) > 0)
         madvise(c->arena, arena_bytes, MADV_HUGEPAGE);
     /*
@@ -656,7 +793,7 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
     const char *ur = getenv("JANAS_URING");
     if (!ur || atoi(ur) != 0)
         c->ring = janas_uring_create(URING_QUEUE);
-    if (c->ring) {
+    if (c->ring && !pages) {
         c->pf_ring[0] = janas_uring_create(PF_MAX);
         c->pf_ring[1] = c->pf_ring[0] ? janas_uring_create(PF_MAX) : NULL;
         if (!c->pf_ring[1]) {
@@ -688,6 +825,12 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
         c->lhead[l] = c->ltail[l] = NONE;
     for (size_t s = 0; s < n_slots; s++) {
         c->key[s] = NONE;
+#if defined(_WIN64) && defined(__x86_64__)
+        if (pages) {
+            c->next[s] = s + 1 < n_slots ? (int32_t)(s + 1) : NONE;
+            continue;
+        }
+#endif
         push_front(c, (int32_t)s);
     }
     c->request = 1; /* stamps start at 0: no slot is in use */
@@ -716,15 +859,15 @@ cache_create(const struct janas_jns *j, uint32_t n_layer, uint32_t n_main,
     uint64_t at = janas_ec_part_bytes(&o.main);
     struct janas_expert_cache *c = NULL;
     if (!o.wide.n_cls) {
-        c = part_create(j, &o.main, level, io, NULL, at, err, err_len);
+        c = part_create(j, &o.main, level, io, NULL, at, NULL, err, err_len);
     } else {
         /* the block's slots right after the model's, in the same arena:
            each a whole number of the model's largest */
         c = part_create(j, &o.main, level, io, NULL,
-                        at + janas_ec_part_bytes(&o.wide), err, err_len);
+                        at + janas_ec_part_bytes(&o.wide), NULL, err, err_len);
         if (c) {
-            c->wide = part_create(j, &o.wide, level, io, c->arena + at, 0, err,
-                                  err_len);
+            c->wide = part_create(j, &o.wide, level, io, c->arena + at, 0, NULL,
+                                  err, err_len);
             if (!c->wide) {
                 janas_expert_cache_destroy(c);
                 c = NULL;
@@ -775,6 +918,22 @@ struct janas_expert_cache *janas_expert_cache_create(const struct janas_jns *j,
                                            err, err_len);
 }
 
+#if defined(_WIN64) && defined(__x86_64__)
+struct janas_expert_cache *
+janas_expert_cache_create_pages(const struct janas_jns *j, uint64_t budget,
+                                int dynamic, struct janas_pool *io, char *err,
+                                size_t err_len)
+{
+    struct janas_ec_part part;
+    struct janas_ec_pages *pages =
+        janas_ec_pages_plan(j, budget, dynamic, &part, err, err_len);
+    if (!pages)
+        return NULL;
+    return part_create(j, &part, 3, io, NULL, janas_ec_part_bytes(&part), pages,
+                       err, err_len);
+}
+#endif
+
 void janas_expert_cache_destroy(struct janas_expert_cache *c)
 {
     if (!c)
@@ -814,8 +973,21 @@ void janas_expert_cache_destroy(struct janas_expert_cache *c)
     for (int i = 0; i < c->n_gfd; i++)
         if (c->gfd[i] >= 0)
             close(c->gfd[i]);
-    if (!c->arena_foreign)
-        janas_aligned_free(c->arena);
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages) {
+        if (getenv("JANAS_CACHE_VERBOSE"))
+            fprintf(stderr,
+                    "janas: expert pages peak=%llu limit=%llu raw=%llu bytes\n",
+                    (unsigned long long)c->pages->peak,
+                    (unsigned long long)c->pages->limit,
+                    (unsigned long long)c->pages->raw);
+        janas_ec_pages_free(c->pages, c->arena);
+    } else
+#endif
+    {
+        if (!c->arena_foreign)
+            janas_aligned_free(c->arena);
+    }
     free(c->where);
     free(c->key);
     free(c->prev);
@@ -875,6 +1047,14 @@ static size_t part_request_max(const struct janas_expert_cache *c)
 
 size_t janas_expert_cache_request_max(const struct janas_expert_cache *c)
 {
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages) {
+        uint64_t n = c->pages->limit / c->slot_bytes;
+        if (n > c->j->h.n_expert)
+            n = c->j->h.n_expert;
+        return n > URING_QUEUE ? URING_QUEUE : (size_t)n;
+    }
+#endif
     size_t m = part_request_max(c);
     if (c->wide && part_request_max(c->wide) < m)
         m = part_request_max(c->wide);
@@ -904,6 +1084,10 @@ static uint64_t part_cut(const struct janas_expert_cache *c, uint64_t at,
 uint64_t janas_expert_cache_cut(const struct janas_expert_cache *c, uint64_t at,
                                 uint64_t end)
 {
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages)
+        return end;
+#endif
     uint64_t main = part_bytes(c), best = part_cut(c, at, end);
     if (c->wide && end > main) {
         uint64_t w = part_cut(c->wide, at > main ? at - main : 0, end - main);
@@ -947,6 +1131,12 @@ static int part_complete(struct janas_expert_cache *c, uint64_t *loads)
 const uint8_t *janas_expert_cache_resident(struct janas_expert_cache *c,
                                            uint64_t *bytes, uint64_t *loads)
 {
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages) {
+        *bytes = *loads = 0;
+        return NULL;
+    }
+#endif
     uint64_t wide_loads = 0;
     if (c->asked_wide || !part_complete(c, loads) ||
         (c->wide && !part_complete(c->wide, &wide_loads)))
@@ -959,12 +1149,22 @@ const uint8_t *janas_expert_cache_resident(struct janas_expert_cache *c,
 const uint8_t *janas_expert_cache_arena(const struct janas_expert_cache *c,
                                         uint64_t *bytes)
 {
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages) {
+        *bytes = 0;
+        return NULL;
+    }
+#endif
     *bytes = arena_used(c) + JANAS_ARENA_GUARD;
     return c->arena;
 }
 
 int janas_expert_cache_rebase(struct janas_expert_cache *c, uint8_t *arena)
 {
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages)
+        return -1;
+#endif
     struct janas_expert_cache *w = c->wide;
     pthread_mutex_lock(&c->api_lock);
     if (w)
@@ -1027,6 +1227,16 @@ uint64_t janas_expert_cache_loads(const struct janas_expert_cache *c)
 int janas_expert_cache_holds_all(const struct janas_expert_cache *c,
                                  uint64_t *held, uint64_t *all)
 {
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages) {
+        int full = janas_ec_holds_all(c);
+        if (held)
+            *held = full ? c->pages->full_bytes : c->pages->limit;
+        if (all)
+            *all = c->pages->full_bytes;
+        return full;
+    }
+#endif
     /* the slots it has, and those of every expert, of each class */
     uint64_t h = 0, a = 0;
     for (int k = 0; k < c->n_cls; k++) {
@@ -1181,12 +1391,23 @@ static int begin_req(struct janas_expert_cache *c, uint32_t layer,
     if (layer >= c->n_layer || n > c->n_slots || n > 256 || c->outstanding ||
         c->asked_wide)
         return -1;
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages) {
+        if (n > janas_expert_cache_request_max(c))
+            return -1;
+        for (size_t i = 0; i < n; i++)
+            if (ids[i] >= c->j->h.n_expert)
+                return -1;
+    }
+#endif
     /* held until finish: the background filling waits for its turn */
     pthread_mutex_lock(&c->api_lock);
     c->n_req_new = 0;
     c->last_request = now();
-    if (!same)
-        c->request++;
+    if (!same && ++c->request == 0) {
+        memset(c->stamp, 0, c->n_slots * sizeof(*c->stamp));
+        c->request = 1;
+    }
     /* a layer before the last one asked: a new pass */
     if (layer < c->cur_layer)
         for (int k = 0; k < c->n_cls; k++) {
@@ -1339,6 +1560,10 @@ void janas_expert_cache_present(struct janas_expert_cache *c, uint32_t layer,
 
 int janas_expert_cache_claim(struct janas_expert_cache *c, const uint8_t *slot)
 {
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages)
+        return 0;
+#endif
     for (int k = 0; k < c->n_cls; k++) {
         const struct janas_ec_slots *q = &c->cls[k];
         const uint8_t *at = c->arena + q->off;
@@ -1359,6 +1584,10 @@ int janas_expert_cache_finish(struct janas_expert_cache *c)
         c->asked_wide = 0;
         return janas_expert_cache_finish(c->wide);
     }
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages && !c->outstanding)
+        return -1;
+#endif
     double t0 = now();
     int rc = wait_jobs(c);
     if ((c->via_ring && c->batch_rc) || c->lost) /* the submission itself
@@ -1394,6 +1623,10 @@ int janas_expert_cache_fetch_many(struct janas_expert_cache *c, uint32_t layer,
 {
     if (c->wide && layer >= c->n_layer)
         return janas_expert_cache_fetch_many(c->wide, layer, ids, n, slots);
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages)
+        return -1;
+#endif
     /* room besides the slots read ahead, which a request never takes */
     if (2 * n > c->n_slots)
         return -1;

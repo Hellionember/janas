@@ -21,7 +21,11 @@
 #include <stdint.h>
 
 #include "expert_cache.h"
+#include "expert_pages.h"
 #include "jns.h"
+
+/* Modified 2026-12-29: add Windows page-backed cache state. */
+struct janas_ec_pages;
 
 /* size classes at most: more distinct sizes are merged, the fewest bytes
    lost (JANAS_CACHE_CLASSES, 1 to this, moves the default) */
@@ -222,6 +226,9 @@ struct janas_expert_cache {
     size_t pf_n[2];
     uint32_t pf_layer[2];
     int pf_inflight[2];
+#if defined(_WIN64) && defined(__x86_64__)
+    struct janas_ec_pages *pages;
+#endif
 };
 
 /* The class of a key, of a slot (expert_cache.c). */
@@ -234,6 +241,10 @@ static inline int janas_ec_key_class(const struct janas_expert_cache *c,
 /* Whether every class has a slot for each of its experts. */
 static inline int janas_ec_holds_all(const struct janas_expert_cache *c)
 {
+#if defined(_WIN64) && defined(__x86_64__)
+    if (c->pages)
+        return c->pages->full_bytes <= c->pages->limit;
+#endif
     for (int k = 0; k < c->n_cls; k++)
         if ((size_t)c->cls[k].n < c->cls[k].keys)
             return 0;

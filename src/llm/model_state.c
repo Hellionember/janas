@@ -24,6 +24,7 @@
 #include "model_impl.h"
 
 #include "expert_cache.h"
+#include "expert_pages.h"
 #include "kv_format.h"
 
 struct janas_llm_state {
@@ -581,8 +582,16 @@ void janas_llm_model_memory(const struct janas_llm_model *m, uint64_t *resident,
         m->ple_tok->offset >= m->j.h.resident_offset && m->ple_tok->bytes < r)
         r -= m->ple_tok->bytes;
     uint64_t c = 0;
-    if (m->cache)
-        janas_expert_cache_arena(m->cache, &c);
+    if (m->cache) {
+        /* Modified 2026-12-29: a CPU page cache never exports its arena. */
+#if defined(_WIN64) && defined(__x86_64__)
+        struct janas_ec_page_usage u;
+        if (janas_ec_pages_usage(m->cache, &u))
+            c = u.raw + u.hot;
+        else
+#endif
+            janas_expert_cache_arena(m->cache, &c);
+    }
     *resident = r;
     *cache = c;
     *kv = (uint64_t)m->kv_bytes + m->vv_bytes + 2 * (uint64_t)m->ks_bytes;

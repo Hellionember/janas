@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
-/* Modified 2026-12-29: reserve disk-only PLE pages on Win64. */
+/* Modified 2026-12-29: reserve disk-only PLE and optional expert pages
+   on Windows x64. */
 /*
  * model_load.c - opening a model: its tensors layer by layer, the MTP
  * block, the buffers, and closing it (see model.h).
@@ -40,6 +41,7 @@
 #include "ple_win.h"
 #include "ple_q1.h"
 #include "expert_cache_layout.h"
+#include "expert_pages.h"
 #include "win_budget.h"
 
 static int meta_u32(struct janas_llm_model *m, const char *suffix, uint32_t *v)
@@ -1842,15 +1844,16 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         janas_m_iqt_plan(m, o->iq_fast);
     /* A full cache can use exact GGUF slot sizes without changing any
        eviction decisions. Never select the experimental partial split. */
-    int try_full = 0, used_full = 0;
+    int try_full = 0, used_full = 0, paged = 0;
     uint64_t cache_limit = o->cache_bytes;
 #if defined(_WIN64) && defined(__x86_64__)
     const char *ec = getenv("JANAS_EXPERT_CLASSES");
-    try_full = ec && !strcmp(ec, "full") && !want_gpu && !m->gpu &&
-               (o->no_npu || (ne && !strcmp(ne, "0"))) && !m->mtp &&
-               !o->mtp_path && !m->mtp_open && m->exp_level == 3 &&
-               !m->exp_planes && !m->lamq && !o->iq_fast && !m->j.slot_grow &&
-               !m->miss_skip && m->k_use == m->k;
+    int cpu_slots = !want_gpu && !m->gpu &&
+                    (o->no_npu || (ne && !strcmp(ne, "0"))) && !m->mtp &&
+                    !o->mtp_path && !m->mtp_open && m->exp_level == 3 &&
+                    !m->exp_planes && !m->lamq && !o->iq_fast &&
+                    !m->j.slot_grow && !m->miss_skip && m->k_use == m->k;
+    try_full = ec && !strcmp(ec, "full") && cpu_slots;
     if (o->budget) {
         /* Reading the resident tensors can take time. Do not spend the
            margin if another application consumed it during that read. */
@@ -1869,6 +1872,26 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                 now.ram < arena + plan.reserve ? "RAM" : "Commit");
             goto fail;
         }
+        if (o->budget->dynamic) {
+            if (!cpu_slots || !m->j.gg) {
+                snprintf(err, err_len, "paged experts require CPU GGUF slots");
+                goto fail;
+            }
+            if (plan.grouped)
+                fprintf(stderr, "janas: full GGUF placement takes precedence "
+                                "over expert pages\n");
+            else {
+                paged = 1;
+                m->cache = janas_expert_cache_create_pages(
+                    &m->j, plan.used, o->budget->dynamic, m->io, err, err_len);
+                if (!m->cache)
+                    goto fail;
+                fprintf(stderr,
+                        "janas: dynamic expert pages, limit %llu bytes, "
+                        "demand reads only\n",
+                        (unsigned long long)plan.used);
+            }
+        }
         if (plan.grouped) {
             /* The budget may be larger than the exact layout. Bound a
                possible fallback allocation too, and report it below. */
@@ -1881,11 +1904,11 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         }
     }
 #endif
-    if (try_full)
+    if (!paged && try_full)
         m->cache = janas_expert_cache_create_full(
             &m->j, m->j.h.n_layer, m->n_layer, cache_limit, m->exp_level, m->io,
             err, err_len, &used_full);
-    else
+    else if (!paged)
         m->cache = janas_expert_cache_create_split(
             &m->j, m->mtp_own_cache ? m->n_layer : m->j.h.n_layer, m->n_layer,
             o->cache_bytes, m->exp_level, m->io, err, err_len);
@@ -1936,7 +1959,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     {
         const char *w = getenv("JANAS_WARM");
         size_t used = 0;
-        m->warm_use = w ? atoi(w) != 0 : o->warm != 0;
+        m->warm_use = !paged && (w ? atoi(w) != 0 : o->warm != 0);
         m->saved_at = time(NULL); /* the first write while in use: later */
         uint32_t *counts = m->warm_use ? janas_m_profile_read(m, &used) : NULL;
         if (m->warm_use) {

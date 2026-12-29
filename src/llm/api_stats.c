@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "llm/chat.h"
+#include "llm/expert_pages.h"
 #include "common/sysinfo.h"
 
 #define MON_REPLIES 16
@@ -160,6 +161,15 @@ int32_t janas_llm_monitor(janas_llm *llm, struct janas_llm_monitor *m)
             janas_expert_cache_holds_all(ec, &held, NULL);
             o.slot_bytes = held / o.cache_slots;
         }
+#if defined(_WIN64) && defined(__x86_64__)
+        /* Modified 2026-12-29: count actual expert slots, not the
+           uncommitted addresses reserved for future requests. */
+        struct janas_ec_page_usage u;
+        if (janas_ec_pages_usage(ec, &u)) {
+            o.cache_slots = u.occupied;
+            o.slot_bytes = u.occupied ? u.raw / u.occupied : 0;
+        }
+#endif
     }
     o.context_size = llm->n_ctx;
     o.rss_bytes = janas_rss_bytes();

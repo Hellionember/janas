@@ -102,7 +102,9 @@ uint64_t janas_expert_cache_room(const struct janas_jns *j, uint32_t n_layer,
 uint64_t janas_expert_cache_slot_bytes(const struct janas_expert_cache *c);
 void janas_expert_cache_destroy(struct janas_expert_cache *c);
 
-/* Its slots (for the model's layers, with an MTP block apart). */
+/* Its slots (for the model's layers, with an MTP block apart).
+   Modified 2026-12-29: the optional Windows page cache reports virtual
+   slots here. For actual occupancy use janas_ec_pages_usage. */
 size_t janas_expert_cache_slots(const struct janas_expert_cache *c);
 
 /* Its size classes (the model's layers'), 1 for an ordinary model; and of
@@ -136,7 +138,8 @@ const uint8_t *janas_expert_cache_resident(struct janas_expert_cache *c,
    host's memory where it is, which sees each slot as it is loaded. The
    bytes given here and by _resident count a guard page past the last
    slot (JANAS_ARENA_GUARD): the GPU's shaders read a few bytes beyond a
-   matrix (Q6_K: 4), and the last slot's had nowhere to go. */
+   matrix (Q6_K: 4), and the last slot's had nowhere to go. The CPU page
+   cache has no importable arena and returns NULL and zero bytes. */
 #define JANAS_ARENA_GUARD 4096
 /* the boundary of the memory a GPU may import: a huge page */
 #define JANAS_HUGE_PAGE ((size_t)2 << 20)

@@ -35,6 +35,17 @@ static int bad(char *err, size_t len, const char *why)
     return -1;
 }
 
+const char *janas_budget_experts(int guarded, struct janas_budget_request *q)
+{
+    const char *d = getenv("JANAS_EXPERT_DYNAMIC");
+    if (d && strcmp(d, "0") && strcmp(d, "1"))
+        return "JANAS_EXPERT_DYNAMIC must be 0 or 1";
+    q->dynamic = d && !strcmp(d, "1");
+    if (q->dynamic && !guarded)
+        return "paged experts require JANAS_COMMIT_GUARD=1";
+    return NULL;
+}
+
 /* Common environment checks for a guarded API open and guarded preflight.
    Only the API has an explicit ECO mode. An explicit KV choice must not
    silently turn into another representation when reading JANAS_KV. */
@@ -222,6 +233,8 @@ int janas_budget_model(const struct janas_jns *j,
             return -1;
         }
     }
+    if (q->dynamic && !j->gg)
+        return bad(err, len, "paged experts require Qwen4-HC GGUF");
     const uint64_t layers = j->h.n_layer, dm = j->h.d_model, ne = j->h.n_expert,
                    k = j->h.n_expert_used, ctx = q->ctx;
     if (strncmp(j->h.arch, "qwen4exp", sizeof(j->h.arch)) || !j->layers ||
@@ -363,6 +376,11 @@ int janas_budget_model(const struct janas_jns *j,
     m->margin = plus(256 * MIB + 8 * emb->dims[1] +
                          m->keys * (64 + 3 * sizeof(struct janas_ec_read)),
                      extra);
+    /* Charge indices for all keys above, even with partial placement. The
+       extra metadata is bounded per slot and per layer. The page budget
+       itself stays at r->used, including all GGUF read padding. */
+    if (q->dynamic)
+        m->margin = plus(m->margin, 64 * 1024 + m->keys * 16 + layers * 16);
     return 0;
 }
 #endif

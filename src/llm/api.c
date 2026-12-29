@@ -736,6 +736,17 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
     if (guard && !guarded && strcmp(guard, "0"))
         return janas_api_fail(JANAS_LLM_EINVAL,
                               "JANAS_COMMIT_GUARD must be 0 or 1");
+#if defined(_WIN64) && defined(__x86_64__)
+    struct janas_budget_request request = {0};
+    const char *cache_error = janas_budget_experts(guarded, &request);
+    if (cache_error)
+        return janas_api_fail(JANAS_LLM_EINVAL, "%s", cache_error);
+#else
+    const char *d = getenv("JANAS_EXPERT_DYNAMIC");
+    if (d && strcmp(d, "0"))
+        return janas_api_fail(JANAS_LLM_EINVAL,
+                              "paged experts require Windows x86-64");
+#endif
     if (guarded) {
         const char *why = guard_profile(&p);
         if (why)
@@ -957,12 +968,12 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
         .kv_mode = kv_mode,
         .iq_fast = iq_fast};
 #if defined(_WIN64) && defined(__x86_64__)
-    struct janas_budget_request request = {.cache = p.cache_bytes,
-                                           .reserve = reserve,
-                                           .ctx = p.n_ctx,
-                                           .min_block = pic_block,
-                                           .kv_mode = kv_mode};
     if (guarded) {
+        request.cache = p.cache_bytes;
+        request.reserve = reserve;
+        request.ctx = p.n_ctx;
+        request.min_block = pic_block;
+        request.kv_mode = kv_mode;
         const char *ec = getenv("JANAS_EXPERT_CLASSES");
         request.full = ec && !strcmp(ec, "full");
         mo.budget = &request;

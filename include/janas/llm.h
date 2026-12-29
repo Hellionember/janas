@@ -215,8 +215,9 @@ JANAS_LLM_API int32_t janas_llm_estimate(const char *path,
                                          const struct janas_llm_params *p,
                                          uint64_t *fixed, uint64_t *experts);
 /* The memory an open model holds: its resident weights, its expert cache
-   (all of it allocated, filled as experts are read), and the keys and
-   values of its context with their scales (allocated for all of n_ctx,
+   (modified 2026-12-29: currently committed pages including prepared
+   copies on the optional Windows page cache, otherwise the arena), and
+   its keys and values with their scales (allocated for all of n_ctx,
    filled as the context grows). Either pointer may be NULL. */
 JANAS_LLM_API int32_t janas_llm_memory(const janas_llm *llm, uint64_t *resident,
                                        uint64_t *cache, uint64_t *kv);
@@ -1224,8 +1225,8 @@ struct janas_llm_monitor {
        found in memory, read from the file (missed, or read ahead and then
        used), bytes read for them and in the background, seconds the
        replies waited for them; its slots and their size (their mean where
-       they differ: a model whose experts differ in size; all 0 without
-       one: a dense model) */
+       they differ; occupied raw slots for the Windows page cache; all 0
+       without one: a dense model) */
     uint64_t experts_used, experts_hit, experts_read, bytes_read, warm_bytes;
     double io_wait_seconds;
     uint64_t cache_slots, slot_bytes;

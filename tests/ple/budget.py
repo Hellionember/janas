@@ -15,7 +15,10 @@ import generate
 def run(exe, work):
     base = {k: v for k, v in os.environ.items() if not k.startswith("JANAS_")}
 
+    reports = refusals = 0
+
     def query(path, *args, settings=None, invalid=False):
+        nonlocal reports, refusals
         result = subprocess.run(
             [exe, path, *args, "--json"], cwd=work, capture_output=True,
             env={**base, **(settings or {})}, timeout=15,
@@ -23,6 +26,7 @@ def run(exe, work):
         if invalid:
             if result.returncode != 2 or result.stdout:
                 raise RuntimeError(f"Expected refusal for {args}: {result}")
+            refusals += 1
             return result.stderr
         if result.returncode not in (0, 3):
             raise RuntimeError(result.stderr.decode(errors="replace"))
@@ -37,6 +41,7 @@ def run(exe, work):
             assert r["ram_short_bytes"] == max(0, need - data["physical_available_bytes"])
             assert r["commit_short_bytes"] == max(0, need - data["commit_available_bytes"])
             assert r["fits"] == (r["ram_short_bytes"] == r["commit_short_bytes"] == 0)
+        reports += 1
         return data
 
     def snapshot():
@@ -80,6 +85,19 @@ def run(exe, work):
     query(fixture, "--ctx", "64", settings={"JANAS_ANA_FRAMES": "unused"}, invalid=True)
     query(fixture, "--ctx", "64", settings={"JANAS_LANGFIX": "unused"}, invalid=True)
     guarded = {"JANAS_COMMIT_GUARD": "1", "JANAS_GPU": "0", "JANAS_NPU": "0"}
+    pages = {"JANAS_EXPERT_DYNAMIC": "1"}
+    assert b"JANAS_COMMIT_GUARD" in query(fixture, settings=pages, invalid=True)
+    assert b"JANAS_EXPERT_DYNAMIC" in query(
+        fixture, settings={**guarded, "JANAS_EXPERT_DYNAMIC": "auto"}, invalid=True
+    )
+    assert b"GGUF" in query(fixture, "--ctx", "64", settings={**guarded, **pages},
+                             invalid=True)
+    gguf = cases[2][0]
+    fixed = query(gguf, "--ctx", "64", settings=guarded)
+    request = query(gguf, "--ctx", "64", settings={**guarded, **pages})
+    assert request["expert_dynamic_requested"] and "expert_dynamic_requested" not in fixed
+    assert request["components"]["margin_bytes"] > fixed["components"]["margin_bytes"]
+    assert request["sparse"]["used_bytes"] == fixed["sparse"]["used_bytes"]
     good = query(fixture, "--ctx", "64", "--kv", "8",
                  settings={**guarded, "JANAS_KV": "8"})
     assert good["kv"] == "8"
@@ -102,7 +120,8 @@ def run(exe, work):
     fixture.with_suffix(".vision.jns").write_bytes(generate.generate("q1", vision=True))
     with_sidecar = query(fixture.as_posix(), "--ctx", "64")
     assert with_sidecar["components"]["scratch_bytes"] > baseline["components"]["scratch_bytes"]
-    print("Preflight: 8 fixtures, 20 reports, 25 refusals, inputs unchanged, vision block checked")
+    print(f"Preflight: {len(cases)} fixtures, {reports} reports, {refusals} refusals, "
+          "inputs unchanged, vision block checked")
 
 
 if __name__ == "__main__":

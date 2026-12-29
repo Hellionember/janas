@@ -21,6 +21,7 @@ static void help(FILE *f)
           "reserve and cache, KV 8 and standard slots. JANAS_KV,\n"
           "JANAS_EXPERT_CLASSES and JANAS_PLE_SPARSE are honored.\n"
           "With JANAS_COMMIT_GUARD=1 use JANAS_GPU=0 and JANAS_NPU=0.\n"
+          "JANAS_EXPERT_DYNAMIC=1 requires this guard and a GGUF.\n"
           "Exit status: 0 estimated fit, 3 defer, 2 invalid or unknown.\n",
           f);
 }
@@ -151,6 +152,12 @@ int main(int argc, char **argv)
     if (!path || !*path)
         goto invalid;
     const char *guard = getenv("JANAS_COMMIT_GUARD");
+    const char *mode_error =
+        janas_budget_experts(guard && !strcmp(guard, "1"), &q);
+    if (mode_error) {
+        fprintf(stderr, "%s\n", mode_error);
+        return 2;
+    }
     if (guard && strcmp(guard, "0")) {
         if (strcmp(guard, "1")) {
             fputs("JANAS_COMMIT_GUARD must be 0 or 1\n", stderr);
@@ -240,12 +247,17 @@ int main(int argc, char **argv)
             result_json(&sparse);
         else
             printf("null");
+        if (q.dynamic)
+            printf(",\"expert_dynamic_requested\":true");
         printf(",\"ordinary\":");
         result_json(&ordinary);
         puts("}");
     } else {
         puts("Windows CPU memory estimate for one Qwen4-HC session\n"
              "Disk PLE, no MTP, IQ_FAST, GPU or NPU. No model was run.");
+        if (q.dynamic)
+            puts("Dynamic expert pages requested. Slots assume the largest "
+                 "expert unless exact full placement takes precedence.");
         printf("Context %" PRIu32 " tokens   KV %s   Cache %s   Classes %s\n",
                q.ctx, janas_kv_mode_name(m.kv_mode),
                q.cache ? "manual" : "auto",

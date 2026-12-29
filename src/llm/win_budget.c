@@ -177,6 +177,21 @@ int janas_budget_model(const struct janas_jns *j,
                        struct janas_budget_model *m, char *err, size_t len)
 {
     memset(m, 0, sizeof(*m));
+    /* These optional probes or side models allocate outside this budget. */
+    const char *extras[] = {"JANAS_LANGFIX",
+                            "JANAS_ANA_MODE",
+                            "JANAS_ANA_FRAMES",
+                            "JANAS_DOUBT_STATS",
+                            "JANAS_DOUBT_X",
+                            "JANAS_DOUBT_RES",
+                            NULL};
+    for (int i = 0; extras[i]; i++) {
+        const char *val = getenv(extras[i]);
+        if (val && *val) {
+            snprintf(err, len, "CPU memory estimate excludes %s", extras[i]);
+            return -1;
+        }
+    }
     const uint64_t layers = j->h.n_layer, dm = j->h.d_model, ne = j->h.n_expert,
                    k = j->h.n_expert_used, ctx = q->ctx;
     if (strncmp(j->h.arch, "qwen4exp", sizeof(j->h.arch)) || !j->layers ||

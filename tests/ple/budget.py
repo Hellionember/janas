@@ -76,7 +76,14 @@ def run(exe, work):
         query(fixture, *args, invalid=True)
     query(fixture, "--ctx", "64", settings={"JANAS_PLE_SPARSE": "bad"}, invalid=True)
     assert snapshot() == before
-    print("Preflight: 8 fixtures, 16 reports, 10 refusals, inputs unchanged")
+    query(fixture, "--ctx", "64", "--kv", "8", settings={"JANAS_KV": "fp16"}, invalid=True)
+    query(fixture, "--ctx", "64", settings={"JANAS_ANA_FRAMES": "unused"}, invalid=True)
+    query(fixture, "--ctx", "64", settings={"JANAS_LANGFIX": "unused"}, invalid=True)
+    baseline = query(fixture.as_posix(), "--ctx", "64")
+    fixture.with_suffix(".vision.jns").write_bytes(generate.generate("q1", vision=True))
+    with_sidecar = query(fixture.as_posix(), "--ctx", "64")
+    assert with_sidecar["components"]["scratch_bytes"] > baseline["components"]["scratch_bytes"]
+    print("Preflight: 8 fixtures, 18 reports, 13 refusals, inputs unchanged, vision block checked")
 
 
 if __name__ == "__main__":

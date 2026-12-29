@@ -6,6 +6,7 @@
 #include <inttypes.h>
 #include <string.h>
 #if defined(_WIN64) && defined(__x86_64__)
+#include "llm/chat.h"
 #include "llm/jns.h"
 #include "llm/kv_format.h"
 #include "llm/win_budget.h"
@@ -148,9 +149,17 @@ int main(int argc, char **argv)
     }
     if (!path || !*path)
         goto invalid;
-    if (!(seen & 16) && (e = getenv("JANAS_KV")) && *e) {
-        if ((q.kv_mode = janas_kv_mode_parse(e)) < 0)
+    if ((e = getenv("JANAS_KV"))) {
+        int mode = janas_kv_mode_parse(e);
+        if (mode < 0)
             goto invalid;
+        if ((seen & 16) && mode != q.kv_mode) {
+            fputs(
+                "JANAS_KV conflicts with --kv and overrides it at load time.\n",
+                stderr);
+            return 2;
+        }
+        q.kv_mode = mode;
     }
     if (!(seen & 32) && (e = getenv("JANAS_EXPERT_CLASSES")) && *e) {
         if (!strcmp(e, "full"))
@@ -168,6 +177,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "metadata: %s\n", err);
         return 2;
     }
+    /* A matching vision sidecar can enlarge the text prefill block too. */
+    q.min_block = janas_api_picture_block(path);
     if (janas_budget_model(&j, &q, &m, err, sizeof err)) {
         janas_jns_close(&j);
         fprintf(stderr, "model: %s\n", err);

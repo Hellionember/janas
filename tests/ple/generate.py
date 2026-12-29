@@ -33,7 +33,7 @@ def string(value):
     return pack("Q", len(binary)) + binary
 
 
-def metadata(fault):
+def metadata(fault, chat=False, vision=False):
     arch = "qwen4exp\x00extra" if fault == "nul" else "qwen4exp"
     entries = [
         string("general.architecture") + pack("I", 8) + string(arch),
@@ -81,6 +81,11 @@ def metadata(fault):
             kind, fmt, values[0] = 10, "Q", (1 << 64) - 1
         entries.append(string("qwen4exp." + key) + pack("IIQ", 9, kind, len(values))
                        + pack(fmt * len(values), *values))
+    if vision:
+        entries.append(string("vision.bidirectional") + pack("II", 4, 1))
+        entries.append(string("vision.max_soft_tokens") + pack("II", 4, 4096))
+    if chat:
+        entries.append(string("tokenizer.chat_template") + pack("I", 8) + string("{{ messages }}"))
     entries.append(string("tokenizer.ggml.model") + pack("I", 8) + string("gpt2"))
     # GPT-2 byte alphabet, preserving IDs 0-3 for the test prompt.
     tokens = ["<eos>", "a", "b", "c"]
@@ -148,10 +153,10 @@ def q1_table():
     return table
 
 
-def generate(format_name, fault=None, shared=False):
+def generate(format_name, fault=None, shared=False, chat=False, vision=False):
     data = bytearray()
     tensors = []
-    meta = metadata(fault)
+    meta = metadata(fault, chat=chat, vision=vision)
     resident_at = 6 * PAGE + align(len(meta), PAGE)
 
     def add(name, typ, cols, rows=0, payload=None):

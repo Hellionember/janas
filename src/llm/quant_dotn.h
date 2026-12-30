@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-30: opt-in AVX-VNNI prefetch for the Q5_K output head. */
 /*
  * quant_dotn.h - the quantized dot products on nv = 1 to 8 vectors
  * (private to quant.c, which includes it once per instruction set).
@@ -105,11 +106,17 @@ DOTN(hsum128_epi32)(__m128i s)
 #define PF_GEMM_HINT _MM_HINT_T0
 #endif
 static inline DOTN_TARGET __attribute__((always_inline)) void
-DOTN(prefetch_ahead)(const void *at, size_t size)
+DOTN(prefetch_at_distance)(const void *at, size_t size, size_t distance)
 {
-    const char *p = (const char *)at + PF_AHEAD;
+    const char *p = (const char *)at + distance;
     for (size_t i = 0; i < size; i += 64)
         _mm_prefetch(p + i, _MM_HINT_T0);
+}
+
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(prefetch_ahead)(const void *at, size_t size)
+{
+    DOTN(prefetch_at_distance)(at, size, PF_AHEAD);
 }
 
 /*
@@ -336,9 +343,10 @@ DOTN(q4k_dotn_body)(const struct janas_block_q4k *w,
 }
 
 static inline DOTN_TARGET __attribute__((always_inline)) void
-DOTN(q5k_dotn_body)(const struct janas_block_q5k *w,
+DOTN(q5k_dotn_prefetch)(const struct janas_block_q5k *w,
                     const struct janas_block_q8k *x, size_t xs, size_t nb,
-                    float *out, const int nv, const uint8_t *pre)
+                    float *out, const int nv, const uint8_t *pre,
+                    const size_t prefetch_distance)
 {
     const __m256i low4 = _mm256_set1_epi8(0x0f);
     const __m256i one = _mm256_set1_epi8(1);
@@ -346,8 +354,8 @@ DOTN(q5k_dotn_body)(const struct janas_block_q5k *w,
     __m128 acc4 = _mm_setzero_ps();
     __m256 acc8 = _mm256_setzero_ps(), accm8 = _mm256_setzero_ps();
     for (size_t b = 0; b < nb; b++) {
-        if (nv <= 2)
-            DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
+        if (nv <= 2 && prefetch_distance)
+            DOTN(prefetch_at_distance)(&w[b], sizeof(w[b]), prefetch_distance);
         uint32_t u[4];
         unpack_scales_u32(w[b].scales, u);
         __m128i sm = _mm_loadu_si128((const __m128i *)u);
@@ -465,6 +473,14 @@ DOTN(q5k_dotn_body)(const struct janas_block_q5k *w,
         _mm256_storeu_ps(r, _mm256_sub_ps(acc8, accm8));
         _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++) out[v] = r[v];
     }
+}
+
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(q5k_dotn_body)(const struct janas_block_q5k *w,
+                    const struct janas_block_q8k *x, size_t xs, size_t nb,
+                    float *out, const int nv, const uint8_t *pre)
+{
+    DOTN(q5k_dotn_prefetch)(w, x, xs, nb, out, nv, pre, PF_AHEAD);
 }
 
 /*
@@ -1132,6 +1148,26 @@ static DOTN_TARGET float DOTN(q5k_dot)(const struct janas_block_q5k *w,
     DOTN(q5k_dotn_body)(w, x, 0, nb, &r, 1, NULL);
     return r;
 }
+
+#ifdef DOTN_Q5K_HEAD
+static DOTN_TARGET float DOTN(q5k_head_dot)(const struct janas_block_q5k *w,
+                                            const struct janas_block_q8k *x,
+                                            size_t nb)
+{
+    float r;
+    DOTN(q5k_dotn_prefetch)(w, x, 0, nb, &r, 1, NULL, 4096);
+    return r;
+}
+
+static DOTN_TARGET float DOTN(q5k_head_end_dot)(const struct janas_block_q5k *w,
+                                                const struct janas_block_q8k *x,
+                                                size_t nb)
+{
+    float r;
+    DOTN(q5k_dotn_prefetch)(w, x, 0, nb, &r, 1, NULL, 0);
+    return r;
+}
+#endif
 
 static DOTN_TARGET float DOTN(q8_0_dot)(const struct janas_block_q8_0 *w,
                                         const struct janas_block_q8k *x,
@@ -6484,6 +6520,10 @@ static DOTN_TARGET float DOTN(iq3s_dot)(const struct janas_block_iq3s *w,
 DOTN_ROWS(q4k, struct janas_block_q4k)
 DOTN_ROWS(q6k, struct janas_block_q6k)
 DOTN_ROWS(q5k, struct janas_block_q5k)
+#ifdef DOTN_Q5K_HEAD
+DOTN_ROWS(q5k_head, struct janas_block_q5k)
+DOTN_ROWS(q5k_head_end, struct janas_block_q5k)
+#endif
 DOTN_ROWS(q8_0, struct janas_block_q8_0)
 DOTN_ROWS(iq4nl, struct janas_block_iq4nl)
 DOTN_ROWS(mxfp4, struct janas_block_mxfp4)

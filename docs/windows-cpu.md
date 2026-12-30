@@ -71,6 +71,27 @@ For example, 6,144 slots of 836 KiB, 2,048 of 932 KiB and 2,048 of 1,060 KiB con
 
 Short, cached single requests can get slower. Larger batches through a worker pool can benefit. The direct GGUF layout describes which bytes are read. It does not by itself imply unbuffered device access. Test the switch separately from slot placement. Unset the variable or set it to `0` to return to the original path.
 
+## Single-token Q5_K output on AVX-VNNI
+
+`JANAS_Q5K_HEAD_PREFETCH=1` is an opt-in CPU experiment for Qwen4-HC. It moves the three prefetch hints per Q5_K block from 2048/2112/2176 to 4096/4160/4224 bytes ahead and omits the hints in the last three rows of the matrix. It uses the existing thread pool and dot product. The weight file, arithmetic, full output vocabulary and sampler are unchanged.
+
+Set `$env:JANAS_Q5K_HEAD_PREFETCH = '1'` in the PowerShell session that will start a **newly built** Janas process. Use `Remove-Item Env:JANAS_Q5K_HEAD_PREFETCH` to return to the default. Only the exact value `1` enables it. It requires the active AVX-VNNI kernel (not plain AVX2 or the AVX-512 path), one position in an ordinary all-logits decode pass, one sequence, and a separate 248320 × 2048 Q5_K output on CPU. Prompt evaluation, multi-token verification, MTP or assistant heads, subset vocabularies, tied embeddings and accelerator projections keep their existing paths.
+
+### Windows CPU check
+
+The figures below are **projection time**, measured on a Core i9-13900HK using a MinGW GCC 16.2.0 CPU release build. Each row has 84 paired trials with matching synthetic Q8_K inputs. Trials alternate which implementation runs first. The times are separate medians. Time saved is the median of the per-pair relative time differences, so it need not equal the difference between the two displayed medians.
+
+| Qwen4 output | Threads | Standard (ms) | Opt-in (ms) | Time saved | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full | 1 | 24.810 | 23.798 | 4.03% | 77/84 |
+| Lite | 1 | 25.192 | 24.038 | 4.28% | 72/84 |
+| Full | 2 | 12.848 | 12.394 | 3.52% | 80/84 |
+| Lite | 2 | 13.193 | 12.713 | 3.60% | 74/84 |
+
+All 83,435,520 timed FP32 comparisons between implementations were bitwise equal and finite. For each matrix and thread count, 24 additional stock-versus-stock pairs showed a median difference below 0.63% in absolute value. Each run read only one 333.4375 MiB output matrix. This test excludes the rest of the model, token selection and end-to-end generation. Measure again on the intended hardware before enabling the option.
+
+The small [dispatch and boundary test](../tests/test_q5k_head.c) needs no GGUF. On a suitable CPU, run it once with normal kernel selection and again with `JANAS_KERNELS=avx2` to check fallback. See the [scope and checks](superpowers/specs/2026-12-30-q5k-head-design.md).
+
 ## Dynamic slots and hot IQ2 copies
 
 For **Windows x86-64, CPU, one guarded Qwen4-HC GGUF text session**, start with the guard settings above. The two switches below default to `0`. Use the same shell for preflight and the eventual open.

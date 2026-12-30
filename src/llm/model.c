@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-30: opt-in AVX-VNNI prefetch for the Q5_K output head. */
 /*
  * model.c - Janas-LLM forward pass (see model.h).
  *
@@ -1008,7 +1009,15 @@ static int forward_output(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
                                        .rows = m->n_vocab,
                                        .cols = dm,
                                        .n_vec = n_out};
-        janas_m_products(m, janas_m_gpu(m, 0), &to, 1);
+        struct janas_gpu *g = janas_m_gpu(m, 0);
+        /* Generation requests all logits even for an ordinary single token.
+           Prompt and draft-model calls request only the final position. */
+        int plain_cpu_head = all_logits && n == 1 && n_out == 1 &&
+                             m->n_parts == 1 && m->a->hc &&
+                             m->output != m->tok_embd && !m->mtp && !m->asst &&
+                             !m->eg && !g && !(m->npu_use && m->npu);
+        if (!plain_cpu_head || !janas_matvec_q5k_head_prefetch(m->compute, &to))
+            janas_m_products(m, g, &to, 1);
     }
     if (logits && m->softcap > 0.0f && !m->vs_n) {
         struct tok_job sc = {.m = m, .n = n_out, .out = logits};

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-30: opt-in AVX-VNNI prefetch for the Q5_K output head. */
 /*
  * quant.h - quantized block formats and dot-product kernels.
  *
@@ -509,6 +510,13 @@ void janas_dequantize(int type, const void *w, float *y, size_t n);
    (rows from a panel's first, a multiple of 8) */
 void janas_dequantize_rows(int type, const void *w, size_t rows, size_t cols,
                            float *y);
+
+/* The opt-in CPU head uses 2048-wide Q5_K rows. Call the row function only
+   when AVX-VNNI is active; remaining covers all rows left in the matrix. */
+int janas_q5k_head_prefetch_available(void);
+void janas_q5k_head_prefetch_rows(const void *w,
+                                 const struct janas_block_q8k *x, size_t rows,
+                                 size_t remaining, float *y);
 
 /*
  * The dot products of `rows` consecutive weight rows (row r at w + r *

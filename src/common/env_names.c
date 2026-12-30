@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
 /* Modified 2026-12-29: recognize Windows CPU and expert cache options. */
+/* Modified 2026-12-30: register the opt-in Q5_K head prefetch. */
 /*
  * env_names.c - the variables of the environment Janas reads (see
  * env_names.h).
@@ -127,6 +128,7 @@ const char *const JANAS_ENV_NAMES[] = {"JANAS_ALPHAVANTAGE_KEY",
                                        "JANAS_KERNELS",
                                        "JANAS_PTQ1_TILES",
                                        "JANAS_Q20_TILES",
+                                       "JANAS_Q5K_HEAD_PREFETCH",
                                        "JANAS_ROW_PIECE_KB",
                                        "JANAS_CPU_TILES",
                                        "JANAS_KEEP_DISK_DAY",

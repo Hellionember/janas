@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-30: opt-in AVX-VNNI prefetch for the Q5_K output head. */
 /*
  * matvec.c - quantized matrix-vector product on a thread pool (see matvec.h).
  */
@@ -122,6 +123,7 @@ struct group_job {
     const struct janas_matvec_task *tasks;
     size_t n;
     size_t *first_row; /* first global row of each task, n + 1 entries */
+    int q5k_head_prefetch;
     size_t div;        /* the chunk is 1/div of the rows still to claim */
     atomic_size_t next;
 };
@@ -183,7 +185,12 @@ static void group_worker(void *arg, int tid, int n_threads)
                 janas_dot_multi_rows_n(k->type, w0, row_bytes, k->x, xs, nv,
                                        k->cols, nr, k->y + r0, ys);
             } else if (nv == 1) {
-                janas_dot_rows(k->type, w0, row_bytes, k->x, nb, nr, k->y + r0);
+                if (job->q5k_head_prefetch)
+                    janas_q5k_head_prefetch_rows(w0, k->x, nr, k->rows - r0,
+                                                 k->y + r0);
+                else
+                    janas_dot_rows(k->type, w0, row_bytes, k->x, nb, nr,
+                                    k->y + r0);
             } else {
                 size_t piece = row_piece_bytes() / row_bytes;
                 if (nv <= 8 || piece < 1)
@@ -308,6 +315,37 @@ static void lamq_group(struct janas_pool *pool,
     }
 }
 
+static void run_group(struct janas_pool *pool,
+                      const struct janas_matvec_task *tasks, size_t n,
+                      size_t *first_row, int q5k_head_prefetch)
+{
+    struct group_job job = {.tasks = tasks, .n = n, .first_row = first_row,
+                            .q5k_head_prefetch = q5k_head_prefetch};
+    job.div = (size_t)janas_pool_active(pool) * 2;
+    atomic_init(&job.next, 0);
+    janas_pool_run(pool, group_worker, &job);
+}
+
+int janas_matvec_q5k_head_enabled(const struct janas_matvec_task *task)
+{
+    if (task->type != JANAS_Q5_K || task->rows != 248320 ||
+        task->cols != 2048 || task->n_vec != 1)
+        return 0;
+    const char *enabled = getenv("JANAS_Q5K_HEAD_PREFETCH");
+    return enabled && !strcmp(enabled, "1") &&
+           janas_q5k_head_prefetch_available();
+}
+
+int janas_matvec_q5k_head_prefetch(struct janas_pool *pool,
+                                   const struct janas_matvec_task *task)
+{
+    if (!janas_matvec_q5k_head_enabled(task))
+        return 0;
+    size_t first_row[] = {0, task->rows};
+    run_group(pool, task, 1, first_row, 1);
+    return 1;
+}
+
 void janas_matvec_q4k_group(struct janas_pool *pool,
                             const struct janas_matvec_task *tasks, size_t n)
 {
@@ -348,10 +386,7 @@ void janas_matvec_q4k_group(struct janas_pool *pool,
     for (size_t i = 0; i < n; i++)
         first_row[i + 1] = first_row[i] + tasks[i].rows;
 
-    struct group_job job = {.tasks = tasks, .n = n, .first_row = first_row};
-    job.div = (size_t)janas_pool_active(pool) * 2;
-    atomic_init(&job.next, 0);
-    janas_pool_run(pool, group_worker, &job);
+    run_group(pool, tasks, n, first_row, 0);
     if (first_row != first_row_small)
         free(first_row);
 }

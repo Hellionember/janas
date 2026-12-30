@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-30: opt-in AVX-VNNI prefetch for the Q5_K output head. */
 /*
  * quant.c - quantized block formats and dot-product kernels (see quant.h).
  */
@@ -1800,6 +1801,7 @@ static int iq_gather_measure(void);
 #undef DOTN_US2
 
 #define DOTN_HAS_VNNI
+#define DOTN_Q5K_HEAD
 #define DOTN(name) name##_vnni
 #define DOTN_TARGET __attribute__((target("avx2,fma,f16c,avxvnni")))
 #define DOTN_ACC(acc, p, s) _mm256_dpwssd_avx_epi32(acc, p, s)
@@ -1807,6 +1809,7 @@ static int iq_gather_measure(void);
 #define DOTN_US2(u0, s0, u1, s1)                                               \
     DOTN_DPBUSD(DOTN_DPBUSD(_mm256_setzero_si256(), u0, s0), u1, s1)
 #include "quant_dotn.h"
+#undef DOTN_Q5K_HEAD
 #undef DOTN
 #undef DOTN_TARGET
 #undef DOTN_ACC
@@ -3097,6 +3100,40 @@ static void ptq1p_rows_any(const void *w, const struct janas_block_q8k *x,
                 janas_dot(JANAS_PTQ1_0, row, x + v * x_stride, nb);
     }
     free(row);
+}
+
+int janas_q5k_head_prefetch_available(void)
+{
+#if defined(__x86_64__)
+    return use_avx2_fma && use_vnni && !use_evnni &&
+           __builtin_cpu_supports("f16c");
+#else
+    return 0;
+#endif
+}
+
+void janas_q5k_head_prefetch_rows(const void *w,
+                                 const struct janas_block_q8k *x, size_t rows,
+                                 size_t remaining, float *y)
+{
+    const size_t nb = 2048 / JANAS_QK;
+    const size_t row_bytes = nb * sizeof(struct janas_block_q5k);
+#if defined(__x86_64__)
+    /* The final block starts 1232 bytes into its 1408-byte row. Its last
+       hint is another 4096 + 128 bytes ahead, in the third following row.
+       This bound is relative to the matrix's end, not the worker's chunk. */
+    size_t ahead = remaining > 3 ? remaining - 3 : 0;
+    if (ahead > rows)
+        ahead = rows;
+    if (ahead)
+        q5k_head_rows_vnni(w, row_bytes, x, nb, ahead, y);
+    if (ahead < rows)
+        q5k_head_end_rows_vnni((const char *)w + ahead * row_bytes, row_bytes,
+                               x, nb, rows - ahead, y + ahead);
+#else
+    (void)remaining;
+    janas_dot_rows(JANAS_Q5_K, w, row_bytes, x, nb, rows, y);
+#endif
 }
 
 void janas_dot_rows(int type, const void *w, size_t row_bytes,

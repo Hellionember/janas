@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Modified 2026-12-30: opt-in AVX-VNNI prefetch for the Q5_K output head. */
 /*
  * matvec.h - quantized matrix-vector product on a thread pool.
  */
@@ -53,5 +54,13 @@ struct janas_matvec_task {
  */
 void janas_matvec_q4k_group(struct janas_pool *pool,
                             const struct janas_matvec_task *tasks, size_t n);
+
+/* Only reads the shape, active kernel selection and process setting. */
+int janas_matvec_q5k_head_enabled(const struct janas_matvec_task *task);
+
+/* Tries the opt-in CPU projection for a separate, full Qwen4 output head.
+   Returns 1 after computing the product, or 0 without touching its output. */
+int janas_matvec_q5k_head_prefetch(struct janas_pool *pool,
+                                   const struct janas_matvec_task *task);
 
 #endif
